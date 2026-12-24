@@ -24,7 +24,7 @@
 # limitations under the License.
 """Inference-only Qwen3.5 Series compatible with HuggingFace weights."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import ClassVar
 
 import torch
@@ -36,6 +36,7 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -189,6 +190,23 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         )
 
         self.layer_scale = getattr(config, "layer_scale", False)
+        self._rvv_layer_decode: (
+            Callable[..., tuple[torch.Tensor, torch.Tensor] | None] | None
+        ) = None
+        self._enable_rvv_layer_decode = (
+            envs.VLLM_RVV_QWEN35_LAYER_DECODE
+            and model_config.enforce_eager
+            and model_config.dtype == torch.bfloat16
+            and is_moe_layer
+            and config.hidden_size == 2048
+            and not self.layer_scale
+            and not self.use_attn_reduce_scatter_for_moe
+            and parallel_config.tensor_parallel_size == 1
+            and parallel_config.pipeline_parallel_size == 1
+            and quant_config is None
+            and vllm_config.lora_config is None
+            and vllm_config.speculative_config is None
+        )
         if self.layer_scale:
             self.attn_layer_scale = torch.nn.Parameter(
                 torch.zeros(
@@ -204,6 +222,25 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                     config.hidden_size,
                 ),
             )
+
+    def process_weights_after_loading(self) -> None:
+        if self._enable_rvv_layer_decode:
+            from .qwen3_5_rvv_decode import bind_rvv_layer_decode
+
+            self._rvv_layer_decode = bind_rvv_layer_decode(self)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        positions: torch.Tensor,
+        **kwargs: object,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._rvv_layer_decode is not None and not kwargs:
+            outputs = self._rvv_layer_decode(hidden_states, residual, positions)
+            if outputs is not None:
+                return outputs
+        return super().forward(hidden_states, residual, positions, **kwargs)
 
 
 @support_torch_compile(
@@ -281,6 +318,52 @@ class Qwen3_5Model(Qwen3NextModel):
             self.norm = PPMissingLayer()
 
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        self._rvv_native_decode_enabled = (
+            envs.VLLM_RVV_QWEN35_NATIVE_DECODE
+            and envs.VLLM_RVV_QWEN35_LAYER_DECODE
+            and vllm_config.model_config.enforce_eager
+            and vllm_config.kv_transfer_config is None
+            and self.start_layer == 0
+            and self.end_layer == len(self.layers) == 40
+        )
+        self._rvv_native_decode: Callable[..., torch.Tensor | None] | None = None
+        self._rvv_native_decode_unavailable = False
+
+    def process_weights_after_loading(self) -> None:
+        self._rvv_native_decode = None
+        self._rvv_native_decode_unavailable = False
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ):
+        if (
+            self._rvv_native_decode_enabled
+            and not self._rvv_native_decode_unavailable
+            and positions.shape[-1] == 1
+            and intermediate_tensors is None
+            and not self.aux_hidden_state_layers
+        ):
+            from .qwen3_5_rvv_step import get_decode_context
+
+            decode_context = get_decode_context()
+            if decode_context is not None:
+                if self._rvv_native_decode is None:
+                    from .qwen3_5_rvv_step import build_native_decode
+
+                    self._rvv_native_decode = build_native_decode(self)
+                    if self._rvv_native_decode is None:
+                        self._rvv_native_decode_unavailable = True
+                if self._rvv_native_decode is not None:
+                    output = self._rvv_native_decode(
+                        input_ids, inputs_embeds, positions, decode_context
+                    )
+                    if output is not None:
+                        return output
+        return super().forward(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # FSE must match construction (Qwen3NextSparseMoeBlock): reroute the

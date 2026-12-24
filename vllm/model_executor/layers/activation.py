@@ -132,7 +132,8 @@ class SiluAndMul(CustomOp):
             or current_platform.is_xpu()
             or (
                 current_platform.is_cpu()
-                and current_platform.get_cpu_architecture() == CpuArchEnum.POWERPC
+                and current_platform.get_cpu_architecture()
+                in (CpuArchEnum.POWERPC, CpuArchEnum.RISCV)
             )
         ):
             self.op = torch.ops._C.silu_and_mul
@@ -154,7 +155,16 @@ class SiluAndMul(CustomOp):
         return self.forward_cuda(x)
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
-        if current_platform.get_cpu_architecture() == CpuArchEnum.POWERPC:
+        arch = current_platform.get_cpu_architecture()
+        if arch == CpuArchEnum.POWERPC:
+            return self.forward_cuda(x)
+        if (
+            arch == CpuArchEnum.RISCV
+            and hasattr(self, "op")
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] % 16 == 0
+            and x.is_contiguous()
+        ):
             return self.forward_cuda(x)
         return self.forward_native(x)
 
@@ -464,7 +474,16 @@ class GeluAndMul(CustomOp):
         return self.forward_cuda(x)
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
-        if current_platform.get_cpu_architecture() == CpuArchEnum.POWERPC:
+        arch = current_platform.get_cpu_architecture()
+        if arch == CpuArchEnum.POWERPC:
+            return self.forward_cuda(x)
+        if (
+            arch == CpuArchEnum.RISCV
+            and hasattr(self, "op")
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] % 16 == 0
+            and x.is_contiguous()
+        ):
             return self.forward_cuda(x)
         return self.forward_native(x)
 
@@ -579,7 +598,16 @@ class NewGELU(CustomOp):
         return self.forward_cuda(x)
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
-        if current_platform.get_cpu_architecture() == CpuArchEnum.POWERPC:
+        arch = current_platform.get_cpu_architecture()
+        if arch == CpuArchEnum.POWERPC:
+            return self.forward_cuda(x)
+        if (
+            arch == CpuArchEnum.RISCV
+            and hasattr(self, "op")
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] % 16 == 0
+            and x.is_contiguous()
+        ):
             return self.forward_cuda(x)
         return self.forward_native(x)
 
@@ -611,7 +639,16 @@ class FastGELU(CustomOp):
         return self.forward_cuda(x)
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
-        if current_platform.get_cpu_architecture() == CpuArchEnum.POWERPC:
+        arch = current_platform.get_cpu_architecture()
+        if arch == CpuArchEnum.POWERPC:
+            return self.forward_cuda(x)
+        if (
+            arch == CpuArchEnum.RISCV
+            and hasattr(self, "op")
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] % 16 == 0
+            and x.is_contiguous()
+        ):
             return self.forward_cuda(x)
         return self.forward_native(x)
 
@@ -644,7 +681,16 @@ class QuickGELU(CustomOp):
         return self.forward_cuda(x)
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
-        if current_platform.get_cpu_architecture() == CpuArchEnum.POWERPC:
+        arch = current_platform.get_cpu_architecture()
+        if arch == CpuArchEnum.POWERPC:
+            return self.forward_cuda(x)
+        if (
+            arch == CpuArchEnum.RISCV
+            and hasattr(self, "op")
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] % 16 == 0
+            and x.is_contiguous()
+        ):
             return self.forward_cuda(x)
         return self.forward_native(x)
 

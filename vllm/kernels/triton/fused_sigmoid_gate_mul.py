@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused sigmoid-gate-multiply Triton kernel: `out = x * sigmoid(gate)`."""
+"""Fused sigmoid-gate-multiply kernels: `out = x * sigmoid(gate)`."""
 
 import torch
 
@@ -42,14 +42,15 @@ def _fused_sigmoid_gate_mul_kernel(
 def fused_sigmoid_gate_mul(
     x: torch.Tensor, gate: torch.Tensor, scale: torch.Tensor | None = None
 ) -> torch.Tensor:
-    """Compute `x * sigmoid(gate)` in a single Triton kernel.
+    """Compute `x * sigmoid(gate)` in a single kernel where supported.
 
-    Falls back to the eager `x * torch.sigmoid(gate)` sequence unless both
-    inputs are same-shape, same-dtype, contiguous 2D CUDA tensors.
+    The RVV path accepts 2D BF16 CPU inputs with a contiguous inner dimension.
+    The Triton path accepts contiguous 2D CUDA tensors. Other inputs use the
+    eager `x * torch.sigmoid(gate)` sequence.
 
     Args:
         x: (num_tokens, hidden) tensor, e.g. attention output.
-        gate: (num_tokens, hidden) pre-sigmoid gate.
+        gate: (num_tokens, hidden) pre-sigmoid gate, or (num_tokens, 1) on CPU.
         scale: optional static per-tensor FP8 scale. When given, the result is
             quantized to float8_e4m3fn; ineligible inputs take the eager
             sequence followed by scaled_fp8_quant.
@@ -58,6 +59,20 @@ def fused_sigmoid_gate_mul(
         A fresh (num_tokens, hidden) tensor with x's dtype (or FP8) and device.
 
     """
+    if (
+        scale is None
+        and x.device.type == gate.device.type == "cpu"
+        and x.dtype == gate.dtype == torch.bfloat16
+        and x.ndim == gate.ndim == 2
+        and x.shape[0] == gate.shape[0]
+        and gate.shape[1] in (1, x.shape[1])
+        and x.stride(1) == gate.stride(1) == 1
+        and not torch.compiler.is_compiling()
+        and not (torch.is_grad_enabled() and (x.requires_grad or gate.requires_grad))
+        and hasattr(torch.ops._C, "riscv_sigmoid_gate_mul_bf16")
+    ):
+        return torch.ops._C.riscv_sigmoid_gate_mul_bf16(x, gate)
+
     if (
         x.ndim != 2
         or x.shape != gate.shape

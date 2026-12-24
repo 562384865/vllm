@@ -80,6 +80,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.pacc.plan import get_forward_plan
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule as fla_chunk_gated_delta_rule,
@@ -778,9 +779,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         elif current_platform.is_cpu():
             from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (
                 register_cpu_gdn_attention_ops,
+                try_rvv_gdn_layer,
             )
 
             register_cpu_gdn_attention_ops()
+            decode = getattr(torch.ops._C, "riscv_gdn_single_decode", None)
+            self._rvv_gdn_layer_op = getattr(decode, "layer", None)
+            gdn_try = getattr(torch.ops._C, "try_rvv_gdn_decode_layer", None)
+            self._rvv_gdn_layer_try_op = (
+                gdn_try.default if gdn_try is not None else None
+            )
+            self._try_rvv_gdn_layer = try_rvv_gdn_layer
             self._forward_method = self.forward_cpu
         elif current_platform.is_rocm():
             self._forward_method = self.forward_hip
@@ -1346,14 +1355,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         return mixed_qkv_out, z_out, b_out, a_out
 
-    def rearrange_mixed_qkv(self, mixed_qkv):
-        """Split packed qkv into contiguous (1, seq, heads, dim) tensors.
+    def rearrange_mixed_qkv(self, mixed_qkv, *, allow_view: bool = False):
+        """Split packed QKV into (1, seq, heads, dim) tensors.
 
-        The original code used `rearrange(x, "l (h d) -> 1 l h d", d=...)`
-        followed by `.contiguous()` on each tensor.  This version flattens
-        all three splits into a single buffer via `torch.cat` so that
-        torch.compile emits one Triton copy kernel instead of three separate
-        contiguous() calls.
+        Use views when the consumer accepts a token stride. The contiguous
+        path combines the three copies into one buffer for torch.compile.
         """
         if mixed_qkv is None:
             return None, None, None
@@ -1364,6 +1370,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         v_dim = self.value_dim // self.tp_size
 
         query, key, value = torch.split(mixed_qkv, [q_dim, k_dim, v_dim], dim=-1)
+        if allow_view and mixed_qkv.stride(-1) == 1:
+            return (
+                query.view(1, seq_len, q_dim // self.head_k_dim, self.head_k_dim),
+                key.view(1, seq_len, k_dim // self.head_k_dim, self.head_k_dim),
+                value.view(1, seq_len, v_dim // self.head_v_dim, self.head_v_dim),
+            )
 
         fused = torch.cat(
             [query.reshape(-1), key.reshape(-1), value.reshape(-1)], dim=0
@@ -1630,14 +1642,72 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         return self._output_projection(core_attn_out, z)
 
+    def _project_cpu_input(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            not self.gqa_interleaved_layout
+            and self.tp_size == 1
+            and hidden_states.shape == (1, 2048)
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            plan = get_forward_plan()
+            if (
+                plan is not None
+                and plan.prefill_tokens == 0
+                and plan.decode_tokens == 1
+            ):
+                project = getattr(
+                    torch.ops._C, "riscv_qwen_gdn_decode_projections", None
+                )
+                qkvz = self.in_proj_qkvz
+                ba = self.in_proj_ba
+                qkvz_weight = getattr(qkvz, "_riscv_linear_weight", None)
+                ba_weight = getattr(ba, "_riscv_linear_weight", None)
+                if (
+                    project is not None
+                    and qkvz_weight is not None
+                    and ba_weight is not None
+                    and type(qkvz.quant_method) is UnquantizedLinearMethod
+                    and type(ba.quant_method) is UnquantizedLinearMethod
+                    and qkvz.bias is None
+                    and ba.bias is None
+                ):
+                    mixed_qkvz, ba_proj = project(hidden_states, qkvz_weight, ba_weight)
+                    if mixed_qkvz is not None and ba_proj is not None:
+                        return mixed_qkvz, ba_proj
+
+        mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+        ba, _ = self.in_proj_ba(hidden_states)
+        return mixed_qkvz, ba
+
     def forward_cpu(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         assert not hasattr(self, "in_proj_qkv"), "lora isn't supported on CPU."
 
-        mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-        ba, _ = self.in_proj_ba(hidden_states)
+        num_tokens = hidden_states.size(0)
+        rvv_decode = (
+            num_tokens == 1
+            and hidden_states.dtype == torch.bfloat16
+            and not self.gqa_interleaved_layout
+            and not torch.compiler.is_compiling()
+            and self.norm._forward_method == self.norm.forward_cpu
+            and self.norm.norm_before_gate
+            and self.norm.group_size in (None, self.head_v_dim)
+        )
+        if (
+            rvv_decode
+            and self._rvv_gdn_layer_op is not None
+            and self.tp_size == 1
+            and hidden_states.shape == (1, 2048)
+        ):
+            output = self._try_rvv_gdn_layer(self, hidden_states)
+            if output is not None:
+                return output
+
+        mixed_qkvz, ba = self._project_cpu_input(hidden_states)
 
         if self.gqa_interleaved_layout:
             # Qwen3-Next: unpack the interleaved GQA layout
@@ -1656,14 +1726,28 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = ba.chunk(2, dim=-1)
 
-        num_tokens = hidden_states.size(0)
-        core_attn_out = torch.zeros(
-            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
+        if rvv_decode and z.is_contiguous():
+            from vllm.model_executor.layers.mamba.ops.cpu.gdn_attention import (
+                try_rvv_gdn_decode,
+            )
 
-        torch.ops.vllm.cpu_gdn_attention_core(
+            output = try_rvv_gdn_decode(self, mixed_qkv, b, a, z)
+            if output is not None:
+                return output
+
+        if num_tokens > 1:
+            core_attn_out = torch.empty(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+        else:
+            core_attn_out = torch.zeros(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+        core_attn_out = torch.ops.vllm.cpu_gdn_attention_core(
             mixed_qkv,
             b,
             a,

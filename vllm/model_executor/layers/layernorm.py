@@ -12,6 +12,7 @@ from vllm import envs, ir
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import CpuArchEnum, current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -158,6 +159,32 @@ class GemmaRMSNorm(CustomOp):
         self.weight = nn.Parameter(torch.zeros(hidden_size))
         set_weight_attrs(self.weight, {"dummy_weight_value": 0.0})
         self.variance_epsilon = eps
+        self._cpu_weight_key = None
+        self._cpu_weight = None
+        self._cache_cpu_weight = (
+            current_platform.is_cpu()
+            and current_platform.get_cpu_architecture() == CpuArchEnum.RISCV
+        )
+        self._riscv_residual_norm = (
+            getattr(torch.ops._C.riscv_add_rms_norm_mixed_bf16, "try_run", None)
+            if self._cache_cpu_weight
+            and hasattr(torch.ops._C, "riscv_add_rms_norm_mixed_bf16")
+            else None
+        )
+
+    def process_weights_after_loading(self) -> None:
+        self._cpu_weight_key = None
+        self._cpu_weight = None
+
+    def _gemma_weight(self) -> torch.Tensor:
+        weight = self.weight
+        if self._cache_cpu_weight and not weight.is_inference():
+            key = (id(weight), weight._version, weight.dtype, weight.device)
+            if self._cpu_weight_key != key:
+                self._cpu_weight = weight.data.float() + 1.0
+                self._cpu_weight_key = key
+            return self._cpu_weight
+        return weight.data.float() + 1.0
 
     def forward_native(
         self,
@@ -165,10 +192,24 @@ class GemmaRMSNorm(CustomOp):
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """PyTorch-native implementation equivalent to forward()."""
-        weight = self.weight.float() + 1.0
+        weight = self._gemma_weight()
         if residual is None:
             return ir.ops.rms_norm(x, weight, self.variance_epsilon)
-        return ir.ops.fused_add_rms_norm(x, residual, weight, self.variance_epsilon)
+        add_norm = ir.ops.fused_add_rms_norm
+        if (
+            self._riscv_residual_norm is not None
+            and torch.is_inference_mode_enabled()
+            and not torch.compiler.is_compiling()
+            and add_norm.is_preferred_eager_provider("vllm_c")
+            and x.ndim == 2
+            and x.size(0) == 1
+        ):
+            out, residual_out = self._riscv_residual_norm(
+                x, residual, weight, self.variance_epsilon
+            )
+            if out is not None:
+                return out, residual_out
+        return add_norm(x, residual, weight, self.variance_epsilon)
 
     def forward_cuda(
         self,
@@ -424,6 +465,61 @@ class RMSNormGated(CustomOp):
         self, x: torch.Tensor, z: torch.Tensor | None = None
     ) -> torch.Tensor:
         return self.forward_cuda(x, z)
+
+    def forward_cpu(
+        self, x: torch.Tensor, z: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        arch = current_platform.get_cpu_architecture()
+        hidden = x.shape[-1]
+        group_ok = self.group_size is None or self.group_size == hidden
+        act = 1 if self.activation == "sigmoid" else 0
+        if (
+            arch == CpuArchEnum.RISCV
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == x.dtype
+            and self.weight.is_contiguous()
+            and group_ok
+            and hidden > 0
+            and hidden % 8 == 0
+            and x.is_contiguous()
+            and (z is None or z.dtype == x.dtype)
+            and hasattr(torch.ops._C, "rms_norm_gated")
+        ):
+            op = torch.ops._C.rms_norm_gated
+            if z is not None and not z.is_contiguous():
+                if (
+                    not self.norm_before_gate
+                    or x.ndim != 3
+                    or z.shape != x.shape
+                    or z.stride(-1) != 1
+                    or torch.compiler.is_compiling()
+                    or (
+                        torch.is_grad_enabled()
+                        and (
+                            x.requires_grad
+                            or z.requires_grad
+                            or self.weight.requires_grad
+                        )
+                    )
+                    or not hasattr(op, "strided")
+                ):
+                    return self.forward_native(x, z)
+                out = torch.empty_like(x)
+                op.strided(out, x, z, self.weight.data, self.eps, act)
+                return out
+            out = torch.empty_like(x)
+            op(
+                out,
+                x,
+                z,
+                self.weight.data,
+                self.eps,
+                self.group_size or 0,
+                self.norm_before_gate,
+                act,
+            )
+            return out
+        return self.forward_native(x, z)
 
 
 def _fla_rms_norm_gated(

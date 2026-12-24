@@ -7,6 +7,9 @@ from itertools import islice
 
 import torch
 from torch import nn
+
+import vllm.envs as envs
+from vllm import ir
 from transformers import Qwen3NextConfig
 
 from vllm.compilation.decorators import support_torch_compile
@@ -24,6 +27,7 @@ from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
 )
+from vllm.model_executor.layers.fused_moe.router.cpu_router import CPURouter
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
@@ -39,6 +43,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -64,6 +69,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.pacc.plan import get_forward_plan
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
@@ -156,6 +162,8 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         self.n_routed_experts = config.num_experts
 
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
+        self.num_experts_per_tok = config.num_experts_per_tok
+        self.norm_topk_prob = bool(getattr(config, "norm_topk_prob", True))
 
         # Resolve shared-expert fusion first (when enabled, TP alignment constraint no
         # longer applies)
@@ -261,6 +269,125 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             else None,
         )
 
+        self._cpu_ffn = current_platform.is_cpu()
+        self._rvv_top8 = (
+            getattr(torch.ops._C, "qwen_shared_routed_top8_single_token", None)
+            if self._cpu_ffn
+            else None
+        )
+        try_top8 = (
+            getattr(torch.ops._C, "try_qwen_shared_routed_top8_single_token", None)
+            if self._rvv_top8 is not None
+            else None
+        )
+        self._rvv_top8_try = try_top8.default if try_top8 is not None else None
+
+    def _try_ffn_single_token(self, hidden_states: torch.Tensor):
+        if (
+            not self._cpu_ffn
+            or not envs.VLLM_CPU_FFN_SINGLE_TOKEN
+            or hidden_states.shape[0] != 1
+            or self.shared_expert is None
+            or self.is_fused_shared_expert_enabled
+            or self.tp_size != 1
+            or self.ep_size != 1
+        ):
+            return None
+
+        gate = self.gate
+        shared = self.shared_expert
+        layers = (gate, shared.gate_up_proj, shared.down_proj, self.shared_expert_gate)
+        packed = tuple(getattr(layer, "_riscv_linear_weight", None) for layer in layers)
+        gate_w, gu_w, down_w, sgate_w = packed
+        routed_experts = getattr(self.experts, "routed_experts", None)
+        router = getattr(self.experts, "router", None)
+        w13 = getattr(routed_experts, "w13_weight", None)
+        w2 = getattr(routed_experts, "w2_weight", None)
+        if router is None or w13 is None or w2 is None:
+            return None
+
+        # CMA weights use the same CPU-readable format. Only allow them here
+        # if the model step is Decode.
+        plan = get_forward_plan()
+        single_decode = (
+            plan is not None and plan.prefill_tokens == 0 and plan.decode_tokens == 1
+        )
+        use_top8 = (
+            self._rvv_top8 is not None
+            and single_decode
+            and type(router) is CPURouter
+            and router.top_k == 8
+            and router.renormalize
+            and router.scoring_func == "softmax"
+            and not router.use_grouped_topk
+            and router.custom_routing_function is None
+            and router.e_score_correction_bias is None
+            and router.eplb_state is None
+            and router.capture_fn is None
+            and router._routing_replay_out is None
+            and gate.out_dtype in (None, torch.bfloat16)
+            and gate.bias is None
+        )
+        if (
+            use_top8
+            and self._rvv_top8_try is not None
+            and gate_w is not None
+            and gu_w is not None
+            and down_w is not None
+            and sgate_w is not None
+            and torch.is_inference_mode_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            out = self._rvv_top8_try(
+                hidden_states, gate_w, gu_w, down_w, sgate_w, w13, w2
+            )
+            if out is not None:
+                return out
+
+        if (
+            hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+            or any(
+                w is None
+                or w.device.type != "cpu"
+                or w.dtype != torch.bfloat16
+                or w.ndim not in (2, 3)
+                or (w.ndim == 3 and w.size(-1) != 64)
+                or not w.is_contiguous()
+                for w in packed
+            )
+            or (
+                not single_decode
+                and any(
+                    getattr(layer, "_riscv_linear_in_cma", False) for layer in layers
+                )
+            )
+        ):
+            return None
+        if (
+            use_top8
+            and hidden_states.shape[1] == 2048
+            and gate_w.shape == (4, 2048, 64)
+            and w13.size(0) == 256
+            and w2.size(0) == 256
+        ):
+            out = torch.empty_like(hidden_states)
+            self._rvv_top8(hidden_states, gate_w, gu_w, down_w, sgate_w, w13, w2, out)
+            return out
+
+        logits, _ = self.gate(hidden_states)
+        topk_weights, topk_ids = router.select_experts(
+            hidden_states=hidden_states,
+            router_logits=logits,
+            topk_indices_dtype=torch.int32,
+        )
+        out = torch.empty((1, hidden_states.shape[1]),
+                          dtype=hidden_states.dtype, device=hidden_states.device)
+        torch.ops._C.qwen_shared_routed_single_token(
+            hidden_states, gu_w, down_w, sgate_w, w13, w2,
+            topk_weights, topk_ids, out)
+        return out
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -273,6 +400,10 @@ class Qwen3NextSparseMoeBlock(nn.Module):
 
         if self.is_sequence_parallel and not already_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
+
+        ffn_out = self._try_ffn_single_token(hidden_states)
+        if ffn_out is not None:
+            return ffn_out.view(orig_shape)
 
         replicated_shared_output = (
             self.shared_expert(hidden_states)
@@ -402,9 +533,64 @@ class Qwen3NextAttention(nn.Module):
             current_platform.is_cuda() or current_platform.is_xpu()
         )
 
-        # Off by default; Qwen3.5 enables the fused sigmoid-gate-mul Triton
-        # kernel post-construction (see Qwen3_5DecoderLayer).
+        self.use_rvv_decode_qkv = (
+            current_platform.is_cpu()
+            and hasattr(torch.ops._C, "riscv_qwen_decode_qkv_bf16")
+            and self.attn_output_gate
+            and type(self.rotary_emb) is MRotaryEmbedding
+            and self.rotary_emb.is_neox_style
+            and not self.rotary_emb.apply_rotary_emb.enable_fp32_compute
+            and self.head_dim <= 512
+            and self.head_dim % 8 == 0
+        )
+        rvv_project = (
+            getattr(torch.ops._C, "try_riscv_qwen_project_decode_qkv_bf16", None)
+            if self.use_rvv_decode_qkv
+            and (self.num_heads, self.num_kv_heads, self.head_dim) == (16, 2, 256)
+            else None
+        )
+        self._rvv_project_decode_qkv = (
+            rvv_project.default if rvv_project is not None else None
+        )
+        # Qwen3.5 can enable the fused Triton gate after construction.
         self.use_fused_output_gate = False
+        self.use_rvv_output_gate = current_platform.is_cpu() and hasattr(
+            torch.ops._C, "riscv_sigmoid_gate_mul_bf16"
+        )
+        rvv_gate_project = (
+            getattr(torch.ops._C, "try_riscv_sigmoid_gate_project_bf16", None)
+            if self.use_rvv_output_gate
+            and self.q_size == 4096
+            and self.hidden_size == 2048
+            else None
+        )
+        self._rvv_gate_project = (
+            rvv_gate_project.default if rvv_gate_project is not None else None
+        )
+
+    def _can_use_rvv_decode_qkv(self, x: torch.Tensor, positions: torch.Tensor) -> bool:
+        return (
+            self.use_rvv_decode_qkv
+            and x.shape[0] == 1
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and (plan := get_forward_plan()) is not None
+            and plan.decode_tokens == 1
+            and plan.prefill_tokens == 0
+            and not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and positions.dtype == torch.int64
+            and positions.shape[-1] == 1
+            and (
+                positions.ndim == 1
+                or (
+                    positions.ndim == 2
+                    and positions.size(0) == 3
+                    and self.rotary_emb.mrope_section is not None
+                )
+            )
+            and ir.ops.rms_norm.get_priority()[:1] == ["vllm_c"]
+        )
 
     def _project_qkv_gate(
         self,
@@ -417,6 +603,15 @@ class Qwen3NextAttention(nn.Module):
         split + QK-RMSNorm + RoPE path. `gate` is `None` when output
         gating is disabled.
         """
+        if self._can_use_rvv_decode_qkv(qkv, positions):
+            rope = self.rotary_emb
+            return torch.ops._C.riscv_qwen_decode_qkv_bf16(
+                qkv, positions, rope._match_cos_sin_cache_dtype(qkv),
+                self.q_norm._gemma_weight(), self.k_norm._gemma_weight(),
+                self.num_heads, self.num_kv_heads, self.q_norm.variance_epsilon,
+                rope.mrope_section or [], rope.mrope_interleaved,
+            )
+
         if self.use_fused_qk_norm_rope_gate:
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
@@ -453,8 +648,6 @@ class Qwen3NextAttention(nn.Module):
             orig_shape = q_gate.shape[:-1]
             q_gate = q_gate.view(*orig_shape, self.num_heads, -1)
             q, gate = torch.chunk(q_gate, 2, dim=-1)
-            q = q.reshape(*orig_shape, -1)
-            gate = gate.reshape(*orig_shape, -1)
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             gate = None
@@ -468,19 +661,82 @@ class Qwen3NextAttention(nn.Module):
         q, k = self.rotary_emb(positions, q, k)
         return q, k, v, gate
 
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor | QuantizedActivation,
-    ) -> torch.Tensor:
+    def _project_attention_inputs(
+        self, hidden_states: torch.Tensor | QuantizedActivation, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        op = self._rvv_project_decode_qkv
+        if (
+            op is not None
+            and isinstance(hidden_states, torch.Tensor)
+            and self._can_use_rvv_decode_qkv(hidden_states, positions)
+        ):
+            linear = self.qkv_proj
+            packed = getattr(linear, "_riscv_linear_weight", None)
+            if (
+                packed is not None
+                and type(linear.quant_method) is UnquantizedLinearMethod
+                and linear.tp_size == 1
+                and linear.bias is None
+            ):
+                rope = self.rotary_emb
+                q, k, v, gate = op(
+                    hidden_states, packed, positions,
+                    rope._match_cos_sin_cache_dtype(hidden_states),
+                    self.q_norm._gemma_weight(), self.k_norm._gemma_weight(),
+                    self.q_norm.variance_epsilon, rope.mrope_section or [],
+                    rope.mrope_interleaved,
+                )
+                if q is not None:
+                    return q, k, v, gate
+
         qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v, gate = self._project_qkv_gate(qkv, positions)
-        attn_output = self.attn(q, k, v)
+        return self._project_qkv_gate(qkv, positions)
+
+    def _project_attention_output(
+        self, attn_output: torch.Tensor, gate: torch.Tensor | None
+    ) -> torch.Tensor:
+        op = self._rvv_gate_project
+        if (
+            op is not None
+            and gate is not None
+            and not self.use_fused_output_gate
+            and attn_output.ndim == 2
+            and attn_output.shape[0] == 1
+            and torch.is_inference_mode_enabled()
+            and not torch.compiler.is_compiling()
+            and (plan := get_forward_plan()) is not None
+            and plan.decode_tokens == 1
+            and plan.prefill_tokens == 0
+        ):
+            linear = self.o_proj
+            packed = getattr(linear, "_riscv_linear_weight", None)
+            if (
+                packed is not None
+                and type(linear.quant_method) is UnquantizedLinearMethod
+                and linear.tp_size == 1
+                and linear.bias is None
+            ):
+                output = op(attn_output, gate, packed)
+                if output is not None:
+                    return output
+
         if gate is not None:
-            if not self.use_fused_output_gate:
+            gate_3d_op = (
+                getattr(torch.ops._C, "riscv_sigmoid_gate_mul_bf16_3d", None)
+                if gate.ndim == 3
+                else None
+            )
+            if not (self.use_fused_output_gate or self.use_rvv_output_gate):
+                if gate.ndim == 3:
+                    gate = gate.reshape(attn_output.shape)
                 attn_output = attn_output * torch.sigmoid(gate)
-            elif get_input_quant_key(self.o_proj) == kFp8StaticTensorSym:
+            elif (
+                self.use_fused_output_gate
+                and get_input_quant_key(self.o_proj) == kFp8StaticTensorSym
+            ):
                 # Sigmoid gate, fused with o_proj's static FP8 input quant.
+                if gate.ndim == 3:
+                    gate = gate.reshape(attn_output.shape)
                 scale = self.o_proj.input_scale
                 attn_output = QuantizedActivation(
                     data=fused_sigmoid_gate_mul(attn_output, gate, scale),
@@ -489,10 +745,27 @@ class Qwen3NextAttention(nn.Module):
                     orig_shape=attn_output.shape,
                     quant_key=kFp8StaticTensorSym,
                 )
+            elif (
+                gate_3d_op is not None
+                and attn_output.ndim == 2
+                and attn_output.is_contiguous()
+            ):
+                attn_output = gate_3d_op(attn_output, gate)
             else:
+                if gate.ndim == 3:
+                    gate = gate.reshape(attn_output.shape)
                 attn_output = fused_sigmoid_gate_mul(attn_output, gate)
         output, _ = self.o_proj(attn_output)
         return output
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
+    ) -> torch.Tensor:
+        q, k, v, gate = self._project_attention_inputs(hidden_states, positions)
+        attn_output = self.attn(q, k, v)
+        return self._project_attention_output(attn_output, gate)
 
 
 class Qwen3NextDecoderLayer(nn.Module):

@@ -539,6 +539,41 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        sections = self.mrope_section
+        if (
+            key is not None
+            and type(self).forward_native is MRotaryEmbedding.forward_native
+            and self.is_neox_style
+            and not self.apply_rotary_emb.enable_fp32_compute
+            and query.dtype == key.dtype == torch.bfloat16
+            and query.ndim == key.ndim == 2
+            and query.stride(-1) == key.stride(-1) == 1
+            and positions.dtype == torch.int64
+            and (
+                positions.ndim == 1
+                or (
+                    positions.ndim == 2
+                    and positions.size(0) == 3
+                    and sections is not None
+                    and len(sections) == 3
+                )
+            )
+            and query.size(0) == key.size(0) == positions.size(-1)
+            and not torch.compiler.is_compiling()
+            and not (
+                torch.is_grad_enabled() and (query.requires_grad or key.requires_grad)
+            )
+            and hasattr(torch.ops._C, "riscv_mrope_bf16")
+        ):
+            return torch.ops._C.riscv_mrope_bf16(
+                positions,
+                query,
+                key,
+                self._match_cos_sin_cache_dtype(query),
+                self.head_size,
+                sections or [],
+                self.mrope_interleaved,
+            )
         return self.forward_native(positions, query, key, offsets)
 
     def forward_xpu(

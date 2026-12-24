@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
+from vllm import envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._cpu_ops import (
     CPUActMethod,
@@ -274,6 +275,18 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
         if self._use_zentorch:
             return
         self._pad_moe_intermediate(layer)
+        if envs.VLLM_PACC and envs.VLLM_PACC_MOE and hasattr(torch.ops._C, "pacc_pack_moe_weight"):
+            try:
+                handle = torch.ops._C.pacc_pack_moe_weight(
+                    layer.w13_weight, layer.w2_weight
+                )
+                if handle >= 0:
+                    layer._pacc_moe_handle = handle
+                    self._pacc_moe_handle = handle
+                else:
+                    logger.warning_once("PACC MoE packing failed; using CPU fused MoE")
+            except Exception as exc:
+                logger.warning_once("Failed to pack PACC MoE weights: %s", exc)
         replace_parameter(
             layer, "w13_weight", cpu_prepack_moe_weight(layer.w13_weight, self.isa)
         )
@@ -318,6 +331,26 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
     ) -> None:
         # apply_router_weight_on_input (topk=1 only) is already applied to
         # hidden_states by MoEPrepareAndFinalizeNoDPEPModular.prepare().
+        pacc_handle = getattr(self, "_pacc_moe_handle", None)
+        from vllm.pacc.plan import get_forward_plan
+
+        pacc_step = get_forward_plan()
+        if (
+            pacc_handle is not None
+            and pacc_handle >= 0
+            and pacc_step is not None
+            and pacc_step.allow_device
+            and hidden_states.shape[0] >= envs.VLLM_PACC_MOE_MIN_TOKENS
+            and activation == MoEActivation.SILU
+            and getattr(self, "w1_bias", None) is None
+            and getattr(self, "w2_bias", None) is None
+            and expert_map is None
+            and not apply_router_weight_on_input
+        ):
+            torch.ops._C.pacc_moe(
+                hidden_states, pacc_handle, topk_weights, topk_ids, output
+            )
+            return
         if self._use_zentorch:
             torch.ops.zentorch.zentorch_fused_moe(
                 output,

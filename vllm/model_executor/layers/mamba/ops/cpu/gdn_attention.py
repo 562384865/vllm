@@ -9,6 +9,7 @@ import torch.nn.functional as F
 import vllm._cpu_ops as ops
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
     causal_conv1d_fn_cpu as causal_conv1d_torch,
@@ -16,6 +17,7 @@ from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
 from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
     causal_conv1d_update_cpu,
 )
+from vllm.pacc.plan import get_forward_plan
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import (
@@ -24,6 +26,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 logger = init_logger(__name__)
 
@@ -135,13 +138,165 @@ def is_arm_bf16() -> bool:
     )
 
 
+def _rvv_gdn_decode_state(
+    layer, *, raw_conv_cache: bool = False
+) -> tuple[torch.Tensor, ...] | None:
+    weight = getattr(layer.conv1d, "_rvv_conv_weight", None)
+    if (
+        weight is None
+        or layer.conv1d.bias is not None
+        or layer.activation not in ("silu", "swish")
+    ):
+        return None
+
+    metadata = get_forward_context().attn_metadata
+    if not isinstance(metadata, dict):
+        return None
+    attn = metadata[layer.prefix]
+    if (
+        attn.num_actual_tokens != 1
+        or attn.num_decode_tokens != 1
+        or attn.num_decodes != 1
+        or attn.num_prefills
+        or attn.spec_sequence_masks is not None
+        or attn.num_accepted_tokens is not None
+        or attn.non_spec_state_indices_tensor is None
+        or attn.non_spec_query_start_loc is None
+    ):
+        return None
+
+    return (
+        weight,
+        layer.kv_cache[0] if raw_conv_cache else _conv_buffer_view(layer),
+        layer.kv_cache[1],
+        attn.non_spec_state_indices_tensor,
+        attn.non_spec_query_start_loc,
+        layer.A_log,
+        layer.dt_bias,
+    )
+
+
+def _rvv_gdn_output_weight(linear) -> torch.Tensor | None:
+    weight = getattr(linear, "_riscv_linear_weight", None)
+    if (
+        type(linear) is RowParallelLinear
+        and linear.tp_size == 1
+        and linear.bias is None
+        and type(linear.quant_method) is UnquantizedLinearMethod
+        and weight is not None
+        and weight.ndim == 3
+    ):
+        return weight
+    return None
+
+
+def try_rvv_gdn_layer(
+    layer, hidden_states: torch.Tensor
+) -> torch.Tensor | None:
+    plan = get_forward_plan()
+    if plan is None or plan.prefill_tokens or plan.decode_tokens != 1:
+        return None
+
+    qkvz, ba = layer.in_proj_qkvz, layer.in_proj_ba
+    qkvz_weight = getattr(qkvz, "_riscv_linear_weight", None)
+    ba_weight = getattr(ba, "_riscv_linear_weight", None)
+    projection_weight = _rvv_gdn_output_weight(layer.out_proj)
+    if (
+        qkvz_weight is None
+        or ba_weight is None
+        or projection_weight is None
+        or type(qkvz.quant_method) is not UnquantizedLinearMethod
+        or type(ba.quant_method) is not UnquantizedLinearMethod
+        or qkvz.bias is not None
+        or ba.bias is not None
+    ):
+        return None
+
+    fast_op = layer._rvv_gdn_layer_try_op
+    use_fast_op = (
+        fast_op is not None
+        and layer.out_proj.output_size == 2048
+        and torch.is_inference_mode_enabled()
+    )
+    state = _rvv_gdn_decode_state(layer, raw_conv_cache=use_fast_op)
+    if state is None:
+        return None
+    norm = layer.norm
+    if use_fast_op:
+        return fast_op(
+            hidden_states,
+            qkvz_weight,
+            ba_weight,
+            *state,
+            norm.weight,
+            norm.eps,
+            int(norm.activation == "sigmoid"),
+            projection_weight,
+            is_conv_state_dim_first(),
+        )
+
+    output = hidden_states.new_empty((1, layer.out_proj.output_size))
+    if layer._rvv_gdn_layer_op(
+        hidden_states,
+        qkvz_weight,
+        ba_weight,
+        *state,
+        output,
+        norm.weight.data,
+        norm.eps,
+        int(norm.activation == "sigmoid"),
+        projection_weight,
+    ):
+        return output
+    return None
+
+
+def try_rvv_gdn_decode(
+    layer,
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    z: torch.Tensor,
+) -> torch.Tensor | None:
+    decode = getattr(torch.ops._C, "riscv_gdn_single_decode", None)
+    gated = getattr(decode, "gated", None)
+    if gated is None:
+        return None
+    state = _rvv_gdn_decode_state(layer)
+    if state is None:
+        return None
+
+    norm = layer.norm
+    inputs = (mixed_qkv, a, b, *state)
+    norm_inputs = (
+        z,
+        norm.weight.data,
+        norm.eps,
+        int(norm.activation == "sigmoid"),
+    )
+
+    projected = getattr(decode, "projected", None)
+    linear = layer.out_proj
+    projection_weight = _rvv_gdn_output_weight(linear)
+    if projected is not None and projection_weight is not None:
+        output = z.new_empty((1, linear.output_size))
+        if projected(*inputs, output, *norm_inputs, projection_weight):
+            return output
+
+    normed = torch.empty_like(z)
+    if gated(*inputs, normed, *norm_inputs):
+        output, _ = linear(normed.flatten(-2))
+        return output
+    return None
+
+
 def cpu_gdn_attention_core(
     mixed_qkv: torch.Tensor,
     b: torch.Tensor,
     a: torch.Tensor,
     core_attn_out: torch.Tensor,
     layer_name: LayerNameType,
-) -> None:
+) -> torch.Tensor:
     """CPU custom op for the core GDN attention computation."""
     layer_name = _resolve_layer_name(layer_name)
     forward_context: ForwardContext = get_forward_context()
@@ -150,14 +305,14 @@ def cpu_gdn_attention_core(
     attn_metadata = forward_context.attn_metadata
 
     if attn_metadata is None:
-        return
+        return core_attn_out
 
     assert isinstance(attn_metadata, dict)
     attn_metadata_i = attn_metadata[layer.prefix]
     assert isinstance(attn_metadata_i, GDNAttentionMetadata)
 
     if attn_metadata_i.num_actual_tokens == 0:
-        return
+        return core_attn_out
 
     # The C++ GDN kernels are BF16-only. fp16 uses the Triton/FLA path in
     # ``layer._forward_core`` (triton 3.x CPU). Convolution on that path is
@@ -168,7 +323,7 @@ def cpu_gdn_attention_core(
             mixed_qkv.dtype,
         )
         layer._forward_core(mixed_qkv, b, a, core_attn_out)
-        return
+        return core_attn_out
 
     assert mixed_qkv.dtype == torch.bfloat16, (
         "CPU GDN attention requires BF16, or FP16 with triton-cpu installed "
@@ -191,17 +346,16 @@ def cpu_gdn_attention_core(
 
     if not spec_decode_cache:
         # ===== Fast path: speculative decoding NOT configured =====
-        # conv-state is exactly (..., dim, width-1); use the original AMX /
-        # torch implementation unchanged.
-        _cpu_gdn_attention_nonspec(
+        # The narrow cache can be updated in place without rollback history.
+        return _cpu_gdn_attention_nonspec(
             layer, attn_metadata_i, mixed_qkv, b, a, core_attn_out
         )
-        return
 
     # ===== Speculative-decoding-aware path (wide rolling conv buffer) =====
     _cpu_gdn_attention_spec_aware(
         layer, attn_metadata_i, mixed_qkv, b, a, core_attn_out, width, state_len
     )
+    return core_attn_out
 
 
 # ---------------------------------------------------------------------------
@@ -214,7 +368,7 @@ def _cpu_gdn_attention_nonspec(
     b: torch.Tensor,
     a: torch.Tensor,
     core_attn_out: torch.Tensor,
-) -> None:
+) -> torch.Tensor:
     assert (
         attn_metadata_i.spec_sequence_masks is None
         and attn_metadata_i.num_accepted_tokens is None
@@ -231,22 +385,58 @@ def _cpu_gdn_attention_nonspec(
     use_cpp_conv = torch.cpu._is_avx512_bf16_supported() or is_arm_bf16()
 
     conv_state = layer.kv_cache[0]
-    if use_cpp_conv:
-        if not is_conv_state_dim_first():
-            conv_state = conv_state.transpose(1, 2)
-    else:
-        if not is_conv_state_dim_first():
-            conv_state = conv_state.transpose(-1, -2)
+    if not is_conv_state_dim_first():
+        conv_state = conv_state.transpose(1, 2)
+    use_rvv_conv = False
+    if not use_cpp_conv:
+        rvv_weight = getattr(layer.conv1d, "_rvv_conv_weight", None)
         conv_weights = layer.conv1d.weight.view(
             layer.conv1d.weight.size(0), layer.conv1d.weight.size(2)
+        )
+        use_rvv_conv = (
+            rvv_weight is not None
+            and mixed_qkv.dtype == torch.bfloat16
+            and conv_weights.dtype == conv_state.dtype == torch.bfloat16
+            and state_indices_tensor.dtype == query_start_loc.dtype == torch.int32
+            and (
+                attn_metadata_i.has_initial_state is None
+                or attn_metadata_i.has_initial_state.dtype == torch.bool
+            )
+            and mixed_qkv.stride(1) == 1
+            and conv_weights.shape == (mixed_qkv.size(1), 4)
+            and conv_state.size(2) == 3
+            and layer.conv1d.bias is None
+            and layer.activation in ("silu", "swish")
         )
 
     # [num_allocated_slots, num_v_heads / tp_size, v_dim, k_dim]
     ssm_state = layer.kv_cache[1]
-    mixed_qkv = mixed_qkv.contiguous()
-    a = a.contiguous()
-    b = b.contiguous()
+    if (
+        use_rvv_conv
+        and not layer.gqa_interleaved_layout
+        and attn_metadata_i.num_decodes == 1
+        and attn_metadata_i.num_decode_tokens == 1
+        and attn_metadata_i.num_prefills == 0
+    ):
+        fused_decode = getattr(torch.ops._C, "riscv_gdn_single_decode", None)
+        if fused_decode is not None and fused_decode(
+            mixed_qkv,
+            a,
+            b,
+            rvv_weight,
+            conv_state,
+            ssm_state,
+            state_indices_tensor,
+            query_start_loc,
+            layer.A_log,
+            layer.dt_bias,
+            core_attn_out,
+        ):
+            return
 
+    # RVV can read QKV directly from the QKVZ projection with its row stride.
+    if not use_rvv_conv:
+        mixed_qkv = mixed_qkv.contiguous()
     num_allocated_slots, head_num, v_dim, k_dim = ssm_state.size()
     ssm_state = ssm_state.view(num_allocated_slots, head_num, k_dim, v_dim)
 
@@ -258,10 +448,20 @@ def _cpu_gdn_attention_nonspec(
     # all decode requests (batched)
     if num_decodes > 0:
         decode_mixed_qkv = mixed_qkv[:num_decode_tokens]
-        decode_b = b[:num_decode_tokens]
-        decode_a = a[:num_decode_tokens]
+        decode_b = b[:num_decode_tokens].contiguous()
+        decode_a = a[:num_decode_tokens].contiguous()
         decode_state_indices = state_indices_tensor[:num_decodes]
-        if use_cpp_conv:
+        if use_rvv_conv:
+            decode_mixed_qkv = torch.ops._C.riscv_causal_conv1d(
+                decode_mixed_qkv,
+                rvv_weight,
+                conv_state,
+                decode_state_indices,
+                None,
+                None,
+                NULL_BLOCK_ID,
+            )
+        elif use_cpp_conv:
             decode_mixed_qkv = _causal_conv1d_update_cpu(
                 x=decode_mixed_qkv,
                 conv_states=conv_state,
@@ -281,7 +481,12 @@ def _cpu_gdn_attention_nonspec(
                 conv_state_indices=decode_state_indices,
             )
 
-        query, key, value = layer.rearrange_mixed_qkv(decode_mixed_qkv)
+        if use_rvv_conv:
+            query, key, value = layer.rearrange_mixed_qkv(
+                decode_mixed_qkv, allow_view=True
+            )
+        else:
+            query, key, value = layer.rearrange_mixed_qkv(decode_mixed_qkv)
 
         attn_out = ops.fused_sigmoid_gating_delta_rule_update_cpu(
             A_log=layer.A_log,
@@ -308,6 +513,10 @@ def _cpu_gdn_attention_nonspec(
         prefill_mixed_qkv = mixed_qkv[prefill_token_start:prefill_token_end]
         prefill_b = b[prefill_token_start:prefill_token_end]
         prefill_a = a[prefill_token_start:prefill_token_end]
+        if prefill_a.stride(1) != 1:
+            prefill_a = prefill_a.contiguous()
+        if prefill_b.stride(1) != 1:
+            prefill_b = prefill_b.contiguous()
         prefill_state_indices = state_indices_tensor[
             num_decodes : num_decodes + num_prefills
         ]
@@ -319,7 +528,17 @@ def _cpu_gdn_attention_nonspec(
             num_decodes : num_decodes + num_prefills
         ]
 
-        if use_cpp_conv:
+        if use_rvv_conv:
+            prefill_mixed_qkv = torch.ops._C.riscv_causal_conv1d(
+                prefill_mixed_qkv,
+                rvv_weight,
+                conv_state,
+                prefill_state_indices,
+                prefill_query_start_loc,
+                prefill_has_initial_state,
+                PAD_SLOT_ID,
+            )
+        elif use_cpp_conv:
             prefill_mixed_qkv = _causal_conv1d_fwd_cpu(
                 x=prefill_mixed_qkv.transpose(0, 1),
                 weight=layer.conv1d.weight,
@@ -343,7 +562,9 @@ def _cpu_gdn_attention_nonspec(
                 activation=layer.activation,
             ).transpose(0, 1)
 
-        query, key, value = layer.rearrange_mixed_qkv(prefill_mixed_qkv)
+        query, key, value = layer.rearrange_mixed_qkv(
+            prefill_mixed_qkv, allow_view=True
+        )
         g, beta = ops.fused_gdn_gating_cpu(
             A_log=layer.A_log, a=prefill_a, b=prefill_b, dt_bias=layer.dt_bias
         )
@@ -353,7 +574,15 @@ def _cpu_gdn_attention_nonspec(
         # separate scatter-back is needed after the call.
         no_initial_state = prefill_state_indices[~prefill_has_initial_state]
         if no_initial_state.numel() > 0:
-            ssm_state[no_initial_state] = 0
+            zero_op = getattr(torch.ops._C, "riscv_zero_state_slots", None)
+            if (
+                zero_op is not None
+                and ssm_state.is_contiguous()
+                and no_initial_state.dtype == torch.int32
+            ):
+                zero_op(ssm_state, no_initial_state)
+            else:
+                ssm_state[no_initial_state] = 0
         attn_out, _ = ops.chunk_gated_delta_rule_cpu(
             query=query,
             key=key,
@@ -367,7 +596,18 @@ def _cpu_gdn_attention_nonspec(
             use_qk_l2norm_in_kernel=True,
             initial_state_indices=prefill_state_indices,
         )
-        core_attn_out[prefill_token_start:prefill_token_end] = attn_out.squeeze(0)
+        squeezed = attn_out.squeeze(0)
+        if (
+            num_decodes == 0
+            and prefill_token_start == 0
+            and prefill_token_end == core_attn_out.size(0)
+            and squeezed.shape == core_attn_out.shape
+            and squeezed.dtype == core_attn_out.dtype
+            and squeezed.is_contiguous()
+        ):
+            return squeezed
+        core_attn_out[prefill_token_start:prefill_token_end] = squeezed
+    return core_attn_out
 
 
 # ---------------------------------------------------------------------------
@@ -716,7 +956,9 @@ def _spec_aware_nonspec(
                 activation=layer.activation,
             ).transpose(0, 1)
 
-        query, key, value = layer.rearrange_mixed_qkv(prefill_mixed_qkv)
+        query, key, value = layer.rearrange_mixed_qkv(
+            prefill_mixed_qkv, allow_view=True
+        )
         g, beta = ops.fused_gdn_gating_cpu(
             A_log=layer.A_log, a=prefill_a, b=prefill_b, dt_bias=layer.dt_bias
         )
@@ -791,7 +1033,7 @@ def _spec_aware_nonspec_subset(
             activation=layer.activation,
         ).transpose(0, 1)
 
-    query, key, value = layer.rearrange_mixed_qkv(conv_out)
+    query, key, value = layer.rearrange_mixed_qkv(conv_out, allow_view=True)
     g, beta = ops.fused_gdn_gating_cpu(
         A_log=layer.A_log, a=a, b=b, dt_bias=layer.dt_bias
     )

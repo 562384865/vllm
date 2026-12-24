@@ -445,6 +445,45 @@ class CPUAttentionBackendImpl(AttentionImpl):
             torch.float32,
         ]:
             self.sinks = self.sinks.to(torch.float32)
+        if (
+            not is_encoder_attention
+            and self.attn_type == AttentionType.DECODER
+            and self.kv_cache_dtype in ("auto", "bfloat16")
+            and self.logits_soft_cap == 0
+            and self.alibi_slopes is None
+            and self.sinks is None
+            and self.sliding_window == -1
+            and attn_metadata.causal
+            and attn_metadata.dynamic_causal is None
+            and attn_metadata.num_decode_tokens == 0
+            and 512 <= num_actual_tokens <= 8192
+            and query.dim() == 3
+            and key.dim() == 3
+            and value.dim() == 3
+            and query.shape[0] >= num_actual_tokens
+            and key.shape[0] >= num_actual_tokens
+            and value.shape[0] >= num_actual_tokens
+            and query.shape[1] == self.num_heads
+            and key.shape[1] == self.num_kv_heads
+            and value.shape[1] == self.num_kv_heads
+            and query.shape[2] == self.head_size
+            and key.shape[2] == self.head_size
+            and value.shape[2] == self.head_size
+            and attn_metadata.query_start_loc.numel() == 2
+            and attn_metadata.seq_lens.numel() == 1
+            and int(attn_metadata.query_start_loc[0].item()) == 0
+            and int(attn_metadata.query_start_loc[1].item()) == num_actual_tokens
+            and int(attn_metadata.seq_lens[0].item()) == num_actual_tokens
+        ):
+            from vllm.pacc.fa import pacc_fa_available, pacc_flash_attn
+
+            if pacc_fa_available():
+                q = query[:num_actual_tokens]
+                k = key[:num_actual_tokens]
+                v = value[:num_actual_tokens]
+                o = output[:num_actual_tokens]
+                if pacc_flash_attn(q, k, v, o, self.scale, True):
+                    return output
         ops.cpu_attention_with_kv_cache(
             query=query[:num_actual_tokens],
             key_cache=key_cache,

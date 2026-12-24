@@ -140,6 +140,17 @@ def _softmax_topk(
     top_k: int,
     renormalize: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        router_logits.device.type == "cpu"
+        and router_logits.dtype == torch.bfloat16
+        and router_logits.size(-1) == 256
+        and top_k == 8
+        and renormalize
+        and router_logits.is_contiguous()
+    ):
+        fn = getattr(torch.ops._C, "riscv_softmax_top8", None)
+        if fn is not None:
+            return fn(router_logits)
     topk_logit_vals, topk_idx = torch.topk(router_logits, k=top_k, dim=-1, sorted=False)
     if renormalize:
         topk_vals = torch.softmax(topk_logit_vals, dim=-1)

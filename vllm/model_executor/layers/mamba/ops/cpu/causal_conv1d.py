@@ -10,6 +10,32 @@ from vllm._cpu_ops import causal_conv1d_update_cpu_vec
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
 
+def _causal_conv1d_shift_cpu(
+    conv_input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """Depthwise causal conv as shifted multiply-adds.
+
+    ``conv_input`` is [dim, width - 1 + seqlen] and ``weight`` is [dim, width].
+    PyTorch's grouped conv1d lowers to one conv2d per channel group on CPUs
+    without a native depthwise kernel, which is catastrophic for the large
+    GDN channel counts.  Expressing the width-4 convolution as a few vectorized
+    elementwise operations avoids that entirely.
+    """
+    dim, total = conv_input.shape
+    width = weight.shape[1]
+    seqlen = total - width + 1
+    x = conv_input.to(torch.float32)
+    w = weight.to(torch.float32)
+    acc = x[:, :seqlen] * w[:, 0:1]
+    for k in range(1, width):
+        acc.addcmul_(x[:, k : k + seqlen], w[:, k : k + 1])
+    if bias is not None:
+        acc.add_(bias.to(torch.float32).unsqueeze(1))
+    return acc
+
+
 def causal_conv1d_fn_cpu(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -39,7 +65,6 @@ def causal_conv1d_fn_cpu(
         (int(query_start_loc[idx].item()), int(query_start_loc[idx + 1].item()))
         for idx in range(query_start_loc.shape[0] - 1)
     ]
-    weight = weight.unsqueeze(1)
 
     for seq_idx, (bos, eos) in enumerate(seq_begin_end_idx):
         if bos == eos:
@@ -52,13 +77,12 @@ def causal_conv1d_fn_cpu(
         if slot == pad_slot_id:
             continue
 
-        seq_x = x[:, bos:eos].unsqueeze(0)
+        seq_x = x[:, bos:eos]
 
         if has_initial_state is not None and bool(has_initial_state[seq_idx].item()):
-            initial_state = conv_states[slot, :, :state_len].unsqueeze(0)
+            initial_state = conv_states[slot, :, :state_len]
         else:
             initial_state = torch.zeros(
-                1,
                 weight.shape[0],
                 state_len,
                 device=seq_x.device,
@@ -66,20 +90,14 @@ def causal_conv1d_fn_cpu(
             )
 
         conv_input = torch.cat([initial_state, seq_x], dim=-1).to(weight.dtype)
-        seq_out = F.conv1d(
-            conv_input,
-            weight,
-            bias,
-            padding=0,
-            groups=weight.shape[0],
-        )
-        seq_out = seq_out[..., -seq_x.shape[-1] :].to(dtype=x.dtype)
+        seq_out = _causal_conv1d_shift_cpu(conv_input, weight, bias)
+        seq_out = seq_out.to(dtype=x.dtype)
 
         if activation in ("silu", "swish"):
             seq_out = F.silu(seq_out)
 
-        out[:, bos:eos] = seq_out.squeeze(0)
-        conv_states[slot, :, :state_len].copy_(conv_input[..., -state_len:].squeeze(0))
+        out[:, bos:eos] = seq_out
+        conv_states[slot, :, :state_len].copy_(conv_input[..., -state_len:])
 
     return out.to(original_x_dtype)
 
