@@ -288,7 +288,7 @@ elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
         # define automatically when those extensions appear in -march.
         if(RVV_BF16_FOUND)
             message(STATUS "BF16 extension detected")
-            set(MARCH_FLAGS -march=rv64gcv_zvfh_zfbfmin_zvfbfwma_zvl${VLLM_RVV_VLEN}b -mrvv-vector-bits=zvl -mabi=lp64d)
+            set(MARCH_FLAGS -march=rv64gcv_zvfh_zvbb_zfbfmin_zvfbfwma_zvl${VLLM_RVV_VLEN}b -mrvv-vector-bits=zvl -mabi=lp64d)
         elseif(RVV_FP16_FOUND)
             message(WARNING "BF16 functionality is not available.")
             set(MARCH_FLAGS -march=rv64gcv_zvfh_zvl${VLLM_RVV_VLEN}b -mrvv-vector-bits=zvl -mabi=lp64d)
@@ -626,6 +626,26 @@ endif()
 
 if (VLLM_PACC AND RVV_BF16_FOUND AND VLLM_RVV_VLEN)
     list(APPEND VLLM_EXT_SRC "csrc/cpu/riscv/qwen35_decode_step.cpp")
+endif()
+
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64" AND RVV_BF16_FOUND AND VLLM_RVV_VLEN)
+    set_source_files_properties(
+        "csrc/cpu/activation.cpp"
+        "csrc/cpu/cpu_attn.cpp"
+        "csrc/cpu/cpu_fused_moe.cpp"
+        "csrc/cpu/layernorm.cpp"
+        "csrc/cpu/pos_encoding.cpp"
+        "csrc/cpu/sgl-kernels/fla.cpp"
+        "csrc/cpu/riscv/linear.cpp"
+        "csrc/cpu/riscv/causal_conv1d.cpp"
+        "csrc/cpu/riscv/packed_bf16.cpp"
+        "csrc/cpu/riscv/qwen35_decode_step.cpp"
+        "csrc/cpu/pacc/pacc_linear.cpp"
+        "csrc/cpu/pacc/pacc_moe.cpp"
+        "csrc/cpu/pacc/pacc_fa.cpp"
+        "csrc/cpu/pacc/pacc_context.cpp"
+        "csrc/cpu/pacc/pacc_epilogue.cpp"
+        PROPERTIES COMPILE_OPTIONS "-O3")
 endif()
 
 if (ENABLE_X86_ISA)

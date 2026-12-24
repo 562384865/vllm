@@ -9,7 +9,7 @@ out=${1:-"$root/vllm/v1/worker/cpu"}
 cc=${CC:-gcc}
 mkdir -p "$out"
 
-"$cc" -O3 -march=rv64gcv_zvbb_zvfbfwma -mabi=lp64d -fopenmp -fPIC -shared \
+"$cc" -O3 -DRVV_TARGET_EVB2 -march=rv64gcv_zvbb_zvfbfwma -mabi=lp64d -fopenmp -fPIC -shared \
     -I "$root/csrc/cpu/riscv" \
     "$root/csrc/cpu/riscv/rvv_lm_head_greedy.c" -lm \
     -o "$out/liblmheadgreedy.so"
