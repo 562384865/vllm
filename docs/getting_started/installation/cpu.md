@@ -154,6 +154,55 @@ VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_VARIANT=cpu VLLM_TARGET_DEVICE=cpu
 - `CPU_VISIBLE_MEMORY_NODES`: specify visible NUMA memory nodes for vLLM CPU workers, similar to ```CUDA_VISIBLE_DEVICES```. The variable only takes effect when VLLM_CPU_OMP_THREADS_BIND is set to `auto`. The variable provides more control for the auto thread-binding feature, such as masking nodes and changing nodes binding sequence.
 - `VLLM_ZENTORCH_WEIGHT_PREPACK` (AMD Zen only): when `ZenCpuPlatform` is active, eagerly prepack linear weights into ZenDNN's blocked layout at model load time, eliminating per-inference layout conversion overhead. Default is `1` (enabled). See [AMD Zen optimizations](#amd-zen-optimizations).
 
+### RISC-V BF16 linear dispatch
+
+With an RVV-enabled build, eager BF16 linear layers use the `rvv` backend with
+`VLLM_CPU_GEMM_BACKEND=auto` or `rvv`. Use `--enforce-eager` to exercise this
+path; other compilation modes keep the native linear. Weights tied with
+embedding stay in their original layout and use a row-major RVV kernel.
+
+A build with `-DVLLM_PACC=ON -DPACC_ROOT=<library_v426>` can additionally bind
+packed weights in PACC CMA memory. Set `VLLM_PACC=1` with a compatible driver
+and `pacc_runnerd`. The standalone CPU runner permits dense device GEMM during
+pure prefill; `VLLM_PACC_M_THRESHOLD` bounds the minimum rows per call (default
+`128`, the measured crossover). On RISC-V, `VLLM_RVV_OUTER_M1=0` disables the
+M=1 outer BF16 GEMM and falls back to the generic accumulation order. Decode
+and mixed batches use the same packed weights with RVV. Set `VLLM_PACC_MOE=0`
+for dense-only measurements.
+
+Dense GEMM and PACC MoE share device threads and reusable CMA buffers.
+Set `VLLM_PACC_STATS=1` before starting the worker to collect device counts
+with `torch.ops._C.pacc_device_stats(False)`. The counters distinguish
+completed device multiplications, CPU expert rows, and recomputed rows.
+
+Set `VLLM_PACC_DEVICE_BIND=1` to reserve the last OpenMP places in the
+current partition for PACC submitters when using `OMP_PROC_BIND=close`.
+This option defaults to off.
+
+With `VLLM_PACC_MOE=1`, setting `VLLM_PACC_MOE_OVERLAP=1` allows
+CPU experts to run while device experts are in progress. The MoE and
+overlap options default to off. For single-token FFN experiments, use
+`VLLM_CPU_FFN_SINGLE_TOKEN=1` and compare with and without
+`VLLM_RVV_FFN_SHARED_TEAM=1`.
+
+Set `VLLM_PACC_MOE_DIRECT_W2=1` to use the experimental CMA output path
+for device experts. The reducer reads W2 results in the original routing
+order. An unavailable output buffer uses the existing copy path. The
+`moe_direct_rows` counter reports rows consumed from CMA.
+
+### RISC-V GDN causal convolution
+
+RVV builds enable fused BF16 causal convolution for non-speculative GDN
+prefill and decode with width 4, no bias, and SiLU activation. The layer
+packs weights once at load time using the RVV linear packer. Computation
+runs on the CPU and does not require PACC. Set `VLLM_RVV_CONV1D=0` before
+loading the model to compare against the generic CPU implementation.
+
+Set `VLLM_RVV_GDN_DECODE=1` to enable the experimental single-token GDN
+recurrence for 128-wide BF16 Q/K/V and an FP32 recurrent cache. Compare it
+with the generic path using `benchmarks/kernels/cpu/benchmark_rvv_gdn_decode.py`.
+The benchmark runs the same Qwen-shaped inputs and cache state on both paths.
+
 ## FAQ
 
 ### Which `dtype` should be used?
