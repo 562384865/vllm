@@ -5,6 +5,7 @@
   #if defined(__riscv_zvfbfwma)
     #include "cpu/riscv/packed_bf16.h"
     #include "cpu/riscv/qwen_decode_qkv.h"
+    #include "cpu/riscv/attention_lossless.h"
   #endif
 
   #include <ATen/Parallel.h>
@@ -580,14 +581,81 @@ riscv_qwen_decode_qkv_bf16(
   return {q, k, qkv.narrow(1, 2 * q_width + kv_width, kv_width), gate};
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+riscv_qwen_prefill_qkv_bf16(
+    const at::Tensor& qkv, const at::Tensor& positions, const at::Tensor& cache,
+    const at::Tensor& q_weight, const at::Tensor& k_weight, int64_t q_heads,
+    int64_t kv_heads, double epsilon, at::IntArrayRef sections, bool interleaved) {
+  const int64_t head_size = q_weight.numel();
+  const auto valid_norm = [&](const at::Tensor& weight) {
+    return weight.is_cpu() && weight.scalar_type() == at::kFloat &&
+           weight.dim() == 1 && weight.numel() == head_size &&
+           weight.is_contiguous();
+  };
+  TORCH_CHECK(qkv.is_cpu() && qkv.scalar_type() == at::kBFloat16 &&
+              qkv.dim() == 2 && qkv.size(0) > 0 && qkv.is_contiguous());
+  const int64_t tokens = qkv.size(0);
+  TORCH_CHECK(head_size > 0 && head_size <= 512 && head_size % 8 == 0 &&
+              valid_norm(q_weight) && valid_norm(k_weight));
+  TORCH_CHECK(q_heads > 0 && kv_heads > 0 &&
+              q_heads <= qkv.size(1) / 2 / head_size &&
+              kv_heads <= (qkv.size(1) / 2 / head_size - q_heads) &&
+              qkv.size(1) == (q_heads + kv_heads) * 2 * head_size);
+  TORCH_CHECK(positions.is_cpu() && positions.scalar_type() == at::kLong &&
+              ((positions.dim() == 1 && positions.size(0) == tokens) ||
+               (positions.dim() == 2 && positions.size(0) == 3 &&
+                positions.size(1) == tokens)));
+  TORCH_CHECK(cache.is_cpu() && cache.scalar_type() == at::kBFloat16 &&
+              cache.dim() == 2 && cache.stride(1) == 1 &&
+              cache.size(1) > 0 && cache.size(1) <= head_size &&
+              cache.size(1) % 2 == 0);
+  const int64_t q_width = q_heads * head_size;
+  const int64_t kv_width = kv_heads * head_size;
+  auto q = at::empty({tokens, q_width}, qkv.options());
+  auto k = at::empty({tokens, kv_width}, qkv.options());
+  auto gate = qkv.as_strided(
+      {tokens, q_heads, head_size},
+      {qkv.stride(0), 2 * head_size, 1}, head_size);
+  const int64_t half = cache.size(1) / 2;
+  const MropeRows rows(positions, cache, sections, interleaved);
+  const auto* input =
+      reinterpret_cast<const c10::BFloat16*>(qkv.const_data_ptr());
+  auto* q_dst = reinterpret_cast<__bf16*>(q.mutable_data_ptr());
+  auto* k_dst = reinterpret_cast<__bf16*>(k.mutable_data_ptr());
+  const auto* q_scale = q_weight.const_data_ptr<float>();
+  const auto* k_scale = k_weight.const_data_ptr<float>();
+  const int64_t qkv_stride0 = qkv.stride(0);
+  at::parallel_for(0, tokens, 1, [&](int64_t begin, int64_t end) {
+    c10::SmallVector<__bf16, 256> terms;
+    for (int64_t token = begin; token < end; ++token) {
+      const auto* cos_sin = rows.gather(token, terms);
+      const auto* tok_input = input + token * qkv_stride0;
+      auto* q_row = q_dst + token * q_width;
+      auto* k_row = k_dst + token * kv_width;
+      for (int64_t head = 0; head < q_heads; ++head) {
+        const int64_t col = head * head_size;
+        normalize_rotate_qwen_head(tok_input + 2 * col, q_row + col, q_scale,
+                                   epsilon, head_size, half, cos_sin);
+      }
+      for (int64_t head = 0; head < kv_heads; ++head) {
+        const int64_t col = head * head_size;
+        normalize_rotate_qwen_head(tok_input + 2 * q_width + col, k_row + col,
+                                   k_scale, epsilon, head_size, half, cos_sin);
+      }
+    }
+  });
+  return {q, k, qkv.narrow(1, 2 * q_width + kv_width, kv_width), gate};
+}
+
 #if defined(__riscv_zvfbfwma)
 using OptionalQkv = std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>,
                                std::optional<at::Tensor>, std::optional<at::Tensor>>;
 
-OptionalQkv try_riscv_qwen_project_decode_qkv_bf16(
+OptionalQkv project_decode_qkv_impl(
     const at::Tensor& hidden, const at::Tensor& packed, const at::Tensor& positions,
     const at::Tensor& cache, const at::Tensor& q_weight, const at::Tensor& k_weight,
-    double epsilon, at::IntArrayRef sections, bool interleaved) {
+    double epsilon, at::IntArrayRef sections, bool interleaved,
+    const vllm::riscv::LosslessBf16Gemv* qkv_lossless) {
   namespace qkv = vllm::riscv::qwen_decode_qkv;
   constexpr int64_t kHidden = 2048;
   static_assert(qkv::kTile == vllm::riscv::kPackTile);
@@ -611,10 +679,21 @@ OptionalQkv try_riscv_qwen_project_decode_qkv_bf16(
     return {};
   }
 
-  auto q = at::empty({1, qkv::kQWidth}, hidden.options());
-  auto k = at::empty({1, qkv::kKVWidth}, hidden.options());
-  auto v = at::empty({1, qkv::kKVWidth}, hidden.options());
-  auto gate = at::empty({1, qkv::kQWidth}, hidden.options());
+  static thread_local at::Tensor q_cache;
+  static thread_local at::Tensor k_cache;
+  static thread_local at::Tensor v_cache;
+  static thread_local at::Tensor gate_cache;
+  auto cached = [&](at::Tensor& slot, at::IntArrayRef shape) -> at::Tensor& {
+    if (!slot.defined() || slot.scalar_type() != hidden.scalar_type() ||
+        slot.sizes() != shape || slot.device() != hidden.device()) {
+      slot = at::empty(shape, hidden.options());
+    }
+    return slot;
+  };
+  auto& q = cached(q_cache, {1, qkv::kQWidth});
+  auto& k = cached(k_cache, {1, qkv::kKVWidth});
+  auto& v = cached(v_cache, {1, qkv::kKVWidth});
+  auto& gate = cached(gate_cache, {1, qkv::kQWidth});
   c10::SmallVector<__bf16, 256> terms;
   const MropeRows rows(positions, cache, sections, interleaved);
   const auto* cos_sin = rows.gather(0, terms);
@@ -631,22 +710,56 @@ OptionalQkv try_riscv_qwen_project_decode_qkv_bf16(
   at::parallel_for(0, qkv::kThreads, 1, [&](int64_t begin, int64_t end) {
     alignas(64) float scratch[qkv::kTile];
     const auto project = [&](int col, bf16* dst) {
-      vllm::riscv::packed_outer_columns(input, weight + col * kHidden, kHidden,
-          0, qkv::kTile, {}, scratch, reinterpret_cast<uint16_t*>(dst));
+      if (qkv_lossless) {
+        qkv_lossless->project_tile_to(input, col, reinterpret_cast<uint16_t*>(dst));
+      } else {
+        vllm::riscv::packed_outer_columns(input, weight + col * kHidden, kHidden,
+            0, qkv::kTile, {}, scratch, reinterpret_cast<uint16_t*>(dst));
+      }
     };
     const auto normalize_rotate = [&](const bf16* src, bf16* dst, bool query) {
       normalize_rotate_qwen_head(src, reinterpret_cast<__bf16*>(dst),
           query ? q_scale : k_scale, epsilon, qkv::kHeadSize, half, cos_sin);
     };
+    const auto project32 = [&](int col, bf16* dst) {
+      qkv_lossless->project_tile32_to(input, col,
+                                      reinterpret_cast<uint16_t*>(dst));
+    };
     for (int64_t worker = begin; worker < end; ++worker) {
-      qkv::run_worker(worker, project, normalize_rotate, q_dst, k_dst, v_dst, gate_dst);
+      if (qkv_lossless) {
+        qkv::run_worker_lossless(worker, project, project32, normalize_rotate,
+                                 q_dst, k_dst, v_dst, gate_dst);
+      } else {
+        qkv::run_worker(worker, project, normalize_rotate, q_dst, k_dst, v_dst,
+                        gate_dst);
+      }
     }
   });
   return {q, k, v, gate};
 }
+
+OptionalQkv try_riscv_qwen_project_decode_qkv_bf16(
+    const at::Tensor& hidden, const at::Tensor& packed, const at::Tensor& positions,
+    const at::Tensor& cache, const at::Tensor& q_weight, const at::Tensor& k_weight,
+    double epsilon, at::IntArrayRef sections, bool interleaved) {
+  return project_decode_qkv_impl(hidden, packed, positions, cache, q_weight,
+                                 k_weight, epsilon, sections, interleaved, nullptr);
+}
 #endif
 
 }  // namespace
+
+#if defined(__riscv_zvfbfwma)
+vllm::riscv::attn::OptionalQkv vllm::riscv::attn::project_decode_qkv(
+    const at::Tensor& hidden, const at::Tensor& packed, const at::Tensor& positions,
+    const at::Tensor& cache, const at::Tensor& q_weight, const at::Tensor& k_weight,
+    double epsilon, at::IntArrayRef sections, bool interleaved,
+    const LosslessBf16Gemv* qkv_lossless) {
+  return project_decode_qkv_impl(hidden, packed, positions, cache, q_weight,
+                                 k_weight, epsilon, sections, interleaved,
+                                 qkv_lossless);
+}
+#endif
 
 TORCH_LIBRARY_FRAGMENT(_C, rvv_mrope_ops) {
 #if defined(__riscv_zvfbfwma)
@@ -663,6 +776,12 @@ TORCH_LIBRARY_FRAGMENT(_C, rvv_mrope_ops) {
       "int[] sections, bool interleaved) -> (Tensor, Tensor, Tensor(a), Tensor)");
   rvv_mrope_ops.impl("riscv_qwen_decode_qkv_bf16", c10::DispatchKey::CPU,
                      &riscv_qwen_decode_qkv_bf16);
+  rvv_mrope_ops.def(
+      "riscv_qwen_prefill_qkv_bf16(Tensor(a) qkv, Tensor positions, Tensor cache, "
+      "Tensor q_weight, Tensor k_weight, int q_heads, int kv_heads, float epsilon, "
+      "int[] sections, bool interleaved) -> (Tensor, Tensor, Tensor(a), Tensor)");
+  rvv_mrope_ops.impl("riscv_qwen_prefill_qkv_bf16", c10::DispatchKey::CPU,
+                     &riscv_qwen_prefill_qkv_bf16);
   rvv_mrope_ops.def(
       "riscv_mrope_bf16(Tensor positions, Tensor query, Tensor key, "
       "Tensor cache, int head_size, int[] sections, bool interleaved) "

@@ -399,3 +399,28 @@ securityContext:
     add:
     - SYS_NICE
 ```
+
+### B2P02 single-token decode helpers
+
+The optimized single-token path also uses two optional user-space shared
+libraries loaded with `ctypes`:
+
+- `libdecodeblocks.so`: block-table and decode-buffer helpers.
+- `liblmheadgreedy.so`: bounded greedy LM-head projection and exact BF16
+  candidate verification.
+
+Build them with the board compiler after installing the wheel:
+
+```bash
+CC=gcc bash tools/build_decode_helpers.sh /path/to/site-packages/vllm/v1/worker/cpu
+```
+
+For the measured B2P02 configuration, run the service/offline benchmark with
+`VLLM_CPU_OMP_THREADS_BIND=0-31`, `OMP_NUM_THREADS=32`,
+`VLLM_CPU_KVCACHE_SPACE=16`, `VLLM_PACC_MOE_DEVICE_ROWS=24`,
+`VLLM_PACC_MOE=1`, `VLLM_PACC_MOE_OVERLAP=1`, `VLLM_PACC_MOE_DIRECT_W2=1`,
+`VLLM_PACC_FA=1`, `VLLM_CPU_FFN_SINGLE_TOKEN=1`,
+`VLLM_RVV_QWEN35_LAYER_DECODE=1`, `VLLM_RVV_QWEN35_NATIVE_DECODE=1`,
+`VLLM_RVV_GDN_DECODE=1`, and both THP levels set to `always`.
+`VLLM_PACC_STRICT=1` makes missing PACC binding fail loudly instead of falling
+back; keep it off while checking compatibility on a new board.

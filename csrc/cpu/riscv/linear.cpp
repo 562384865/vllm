@@ -8,6 +8,8 @@
 #include <cstring>
 #include <optional>
 #include <tuple>
+#include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -17,6 +19,9 @@
 #include "cpu/riscv/gdn_input_projection.h"
 #include "cpu/riscv/moe_router.h"
 #include "cpu/riscv/packed_bf16.h"
+#if defined(__riscv_zvfbfwma)
+#include "cpu/riscv/lossless_bf16_gemv.h"
+#endif
 
 namespace vllm::riscv {
 namespace {
@@ -69,6 +74,21 @@ inline bool is_packed_bf16_matrix(const at::Tensor& weight, int64_t tiles,
 
 #endif
 
+#if defined(__riscv_zvfbfwma)
+inline bool lm_head_lossless_enabled() {
+  const char* value = std::getenv("VLLM_EXPERIMENT_RVV_LM_HEAD_LOSSLESS");
+  return value != nullptr && std::atoi(value) != 0;
+}
+
+struct LmHeadLosslessState {
+  std::mutex mutex;
+  std::unique_ptr<LosslessBf16Gemv> packed;
+  const uint16_t* source = nullptr;
+  int64_t n = 0;
+  int64_t k = 0;
+};
+#endif
+
 void local_linear(const at::Tensor& x, const at::Tensor& weight, int64_t n,
                   Bias bias, at::Tensor& out) {
   const int64_t m = x.size(0);
@@ -78,6 +98,35 @@ void local_linear(const at::Tensor& x, const at::Tensor& weight, int64_t n,
   auto* dst = reinterpret_cast<uint16_t*>(out.mutable_data_ptr());
 
 #if defined(__riscv_zvfbfwma)
+  if (outer_m1_enabled() && m == 1 && weight.dim() == 2 &&
+      weight.is_cpu() && weight.is_contiguous() &&
+      weight.scalar_type() == at::kBFloat16 && lm_head_lossless_enabled() &&
+      n == 248320 && k == 2048 && !bias.bf16 && !bias.fp32) {
+    static LmHeadLosslessState state;
+    const auto* source = bf16_data(weight);
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.packed || state.source != source || state.n != n || state.k != k) {
+      auto packed = std::make_unique<LosslessBf16Gemv>(k, n);
+      const int64_t blocks = n / kPackTile;
+      at::parallel_for(0, blocks, 1, [&](int64_t begin, int64_t end) {
+        for (int64_t t = begin; t < end; ++t) {
+          packed->pack_rowmajor_tile(source, t * kPackTile);
+        }
+      });
+      state.packed = std::move(packed);
+      state.source = source;
+      state.n = n;
+      state.k = k;
+    }
+    const auto& gemv = *state.packed;
+    at::parallel_for(0, tiles, 1, [&](int64_t begin, int64_t end) {
+      for (int64_t t = begin; t < end; ++t) {
+        const int64_t col = t * kPackTile;
+        gemv.project_tile_to(a, col, dst + col);
+      }
+    });
+    return;
+  }
   if (outer_m1_enabled() && weight.dim() == 3 && m == 1 &&
       weight.scalar_type() == at::kBFloat16) {
     const auto* b = reinterpret_cast<const uint16_t*>(weight.const_data_ptr());

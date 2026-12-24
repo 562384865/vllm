@@ -441,9 +441,7 @@ class AttentionScheduler {
     };
     const int32_t original_q_head_per_kv =
         input.num_heads_q / input.num_heads_kv;
-    const int32_t min_split_kv_len =
-        ((max_num_q_per_iter * 16 + kv_len_alignment - 1) / kv_len_alignment) *
-        kv_len_alignment;
+
     const int64_t default_tile_size = calcu_default_tile_size(
         cache_size, input.head_dim, input.elem_size, input.q_buffer_elem_size,
         input.logits_buffer_elem_size, input.output_buffer_elem_size,
@@ -536,6 +534,19 @@ class AttentionScheduler {
           total_kv_len += curr_kv_len;
         }
       }
+      bool all_single_token = true;
+      for (int32_t req_id = 0; req_id < input.num_reqs; ++req_id) {
+        if (request_q_token_num(req_id) != 1) {
+          all_single_token = false;
+          break;
+        }
+      }
+      const int32_t min_split_kv_len =
+          all_single_token
+              ? kv_len_alignment
+              : ((max_num_q_per_iter * 16 + kv_len_alignment - 1) /
+                 kv_len_alignment) *
+                    kv_len_alignment;
       const int64_t kv_len_per_thread =
           (((total_kv_len / thread_num) + kv_len_alignment - 1) /
            kv_len_alignment) *

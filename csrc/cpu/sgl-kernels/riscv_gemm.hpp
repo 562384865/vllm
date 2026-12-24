@@ -53,54 +53,68 @@ inline void riscv_sbgemm(char transa, char transb, int m, int n, int k,
     const bool b_trans = (transb == 't' || transb == 'T');
     const bool fast = (alpha == 1.0f);
     if (fast && !b_trans && m == 128 && k > 0) {
-      const size_t vl = __riscv_vsetvl_e32m8(32);
-      if (vl == 32) {
-        for (int j = 0; j < n; ++j) {
-          float* c = C + static_cast<size_t>(j) * ldc;
-          init_column(c, m, beta);
-          {
-            auto acc0 = __riscv_vle32_v_f32m8(c + 0, vl);
-            auto acc1 = __riscv_vle32_v_f32m8(c + 32, vl);
-            for (int kk = 0; kk < k; ++kk) {
-              const size_t b_off =
-                  static_cast<size_t>(kk) + static_cast<size_t>(j) * ldb;
-              const uint16_t b_bits = B[b_off];
-              if ((b_bits & 0x7fff) == 0) continue;
-              const __bf16 b_bf = reinterpret_cast<const __bf16*>(B)[b_off];
-              const uint16_t* a_row = A + static_cast<size_t>(kk) * lda;
-              auto a0 = __riscv_vle16_v_bf16m4(
-                  reinterpret_cast<const __bf16*>(a_row + 0), vl);
-              acc0 = __riscv_vfwmaccbf16_vf_f32m8(acc0, b_bf, a0, vl);
-              auto a1 = __riscv_vle16_v_bf16m4(
-                  reinterpret_cast<const __bf16*>(a_row + 32), vl);
-              acc1 = __riscv_vfwmaccbf16_vf_f32m8(acc1, b_bf, a1, vl);
-            }
-            __riscv_vse32_v_f32m8(c + 0, acc0, vl);
-            __riscv_vse32_v_f32m8(c + 32, acc1, vl);
+      const size_t vl = 32;
+      int j0 = 0;
+      for (; j0 + 3 <= n; j0 += 3) {
+        for (int mb = 0; mb < m; mb += 32) {
+          vfloat32m8_t acc0 = __riscv_vfmv_v_f_f32m8(0.0f, vl);
+          vfloat32m8_t acc1 = acc0, acc2 = acc0;
+          if (beta == 1.0f) {
+            acc0 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0) * ldc + mb, vl);
+            acc1 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0 + 1) * ldc + mb, vl);
+            acc2 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0 + 2) * ldc + mb, vl);
+          } else if (beta != 0.0f) {
+            acc0 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0) * ldc + mb, vl);
+            acc1 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0 + 1) * ldc + mb, vl);
+            acc2 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0 + 2) * ldc + mb, vl);
+            acc0 = __riscv_vfmul_vf_f32m8(acc0, beta, vl);
+            acc1 = __riscv_vfmul_vf_f32m8(acc1, beta, vl);
+            acc2 = __riscv_vfmul_vf_f32m8(acc2, beta, vl);
           }
-          {
-            auto acc0 = __riscv_vle32_v_f32m8(c + 64, vl);
-            auto acc1 = __riscv_vle32_v_f32m8(c + 96, vl);
-            for (int kk = 0; kk < k; ++kk) {
-              const size_t b_off =
-                  static_cast<size_t>(kk) + static_cast<size_t>(j) * ldb;
-              const uint16_t b_bits = B[b_off];
-              if ((b_bits & 0x7fff) == 0) continue;
-              const __bf16 b_bf = reinterpret_cast<const __bf16*>(B)[b_off];
-              const uint16_t* a_row = A + static_cast<size_t>(kk) * lda;
-              auto a0 = __riscv_vle16_v_bf16m4(
-                  reinterpret_cast<const __bf16*>(a_row + 64), vl);
-              acc0 = __riscv_vfwmaccbf16_vf_f32m8(acc0, b_bf, a0, vl);
-              auto a1 = __riscv_vle16_v_bf16m4(
-                  reinterpret_cast<const __bf16*>(a_row + 96), vl);
-              acc1 = __riscv_vfwmaccbf16_vf_f32m8(acc1, b_bf, a1, vl);
-            }
-            __riscv_vse32_v_f32m8(c + 64, acc0, vl);
-            __riscv_vse32_v_f32m8(c + 96, acc1, vl);
+          for (int kk = 0; kk < k; ++kk) {
+            auto av = __riscv_vle16_v_bf16m4(
+                reinterpret_cast<const __bf16*>(
+                    A + static_cast<size_t>(kk) * lda + mb), vl);
+            const uint16_t b0 = B[static_cast<size_t>(kk) +
+                                  static_cast<size_t>(j0) * ldb];
+            const uint16_t b1 = B[static_cast<size_t>(kk) +
+                                  static_cast<size_t>(j0 + 1) * ldb];
+            const uint16_t b2 = B[static_cast<size_t>(kk) +
+                                  static_cast<size_t>(j0 + 2) * ldb];
+            acc0 = __riscv_vfwmaccbf16_vf_f32m8(
+                acc0, *reinterpret_cast<const __bf16*>(&b0), av, vl);
+            acc1 = __riscv_vfwmaccbf16_vf_f32m8(
+                acc1, *reinterpret_cast<const __bf16*>(&b1), av, vl);
+            acc2 = __riscv_vfwmaccbf16_vf_f32m8(
+                acc2, *reinterpret_cast<const __bf16*>(&b2), av, vl);
           }
+          __riscv_vse32_v_f32m8(C + static_cast<size_t>(j0) * ldc + mb, acc0, vl);
+          __riscv_vse32_v_f32m8(C + static_cast<size_t>(j0 + 1) * ldc + mb, acc1, vl);
+          __riscv_vse32_v_f32m8(C + static_cast<size_t>(j0 + 2) * ldc + mb, acc2, vl);
         }
-        return;
       }
+      for (; j0 < n; ++j0) {
+        for (int mb = 0; mb < m; mb += 32) {
+          vfloat32m8_t acc0 = __riscv_vfmv_v_f_f32m8(0.0f, vl);
+          if (beta == 1.0f) {
+            acc0 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0) * ldc + mb, vl);
+          } else if (beta != 0.0f) {
+            acc0 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0) * ldc + mb, vl);
+            acc0 = __riscv_vfmul_vf_f32m8(acc0, beta, vl);
+          }
+          for (int kk = 0; kk < k; ++kk) {
+            auto av = __riscv_vle16_v_bf16m4(
+                reinterpret_cast<const __bf16*>(
+                    A + static_cast<size_t>(kk) * lda + mb), vl);
+            const uint16_t b0 = B[static_cast<size_t>(kk) +
+                                  static_cast<size_t>(j0) * ldb];
+            acc0 = __riscv_vfwmaccbf16_vf_f32m8(
+                acc0, *reinterpret_cast<const __bf16*>(&b0), av, vl);
+          }
+          __riscv_vse32_v_f32m8(C + static_cast<size_t>(j0) * ldc + mb, acc0, vl);
+        }
+      }
+      return;
     }
     for (int j = 0; j < n; ++j) {
       float* c = C + static_cast<size_t>(j) * ldc;
@@ -151,6 +165,85 @@ inline void riscv_sbgemm(char transa, char transb, int m, int n, int k,
         }
         float* out = C + static_cast<size_t>(i) + static_cast<size_t>(j) * ldc;
         *out = alpha * sum + (beta == 0.0f ? 0.0f : beta * (*out));
+      }
+    }
+    return;
+  }
+  if (alpha == 1.0f && (k % 16) == 0 && m >= 2) {
+    const size_t vl = 16;
+    const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    for (int j = 0; j < n; j += 2) {
+      const int jn = std::min(2, n - j);
+      const uint16_t* b0 = B + static_cast<size_t>(j) * ldb;
+      const uint16_t* b1 =
+          jn > 1 ? B + static_cast<size_t>(j + 1) * ldb : b0;
+      int i = 0;
+      for (; i + 1 < m; i += 2) {
+        const uint16_t* a0 = A + static_cast<size_t>(i) * lda;
+        const uint16_t* a1 = A + static_cast<size_t>(i + 1) * lda;
+        auto c00 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        auto c01 = c00, c10 = c00, c11 = c00;
+        for (int kk = 0; kk < k; kk += 16) {
+          auto bv0 = __riscv_vle16_v_bf16m2(
+              reinterpret_cast<const __bf16*>(b0 + kk), vl);
+          auto av0 = __riscv_vle16_v_bf16m2(
+              reinterpret_cast<const __bf16*>(a0 + kk), vl);
+          auto av1 = __riscv_vle16_v_bf16m2(
+              reinterpret_cast<const __bf16*>(a1 + kk), vl);
+          c00 = __riscv_vfwmaccbf16_vv_f32m4_tu(c00, av0, bv0, vl);
+          c10 = __riscv_vfwmaccbf16_vv_f32m4_tu(c10, av1, bv0, vl);
+          if (jn > 1) {
+            auto bv1 = __riscv_vle16_v_bf16m2(
+                reinterpret_cast<const __bf16*>(b1 + kk), vl);
+            c01 = __riscv_vfwmaccbf16_vv_f32m4_tu(c01, av0, bv1, vl);
+            c11 = __riscv_vfwmaccbf16_vv_f32m4_tu(c11, av1, bv1, vl);
+          }
+        }
+        float s00 = __riscv_vfmv_f_s_f32m1_f32(
+            __riscv_vfredusum_vs_f32m4_f32m1(c00, zero, vl));
+        float s10 = __riscv_vfmv_f_s_f32m1_f32(
+            __riscv_vfredusum_vs_f32m4_f32m1(c10, zero, vl));
+        float* o00 = C + static_cast<size_t>(i) + static_cast<size_t>(j) * ldc;
+        float* o10 = C + static_cast<size_t>(i + 1) + static_cast<size_t>(j) * ldc;
+        *o00 = s00 + (beta == 0.0f ? 0.0f : beta * (*o00));
+        *o10 = s10 + (beta == 0.0f ? 0.0f : beta * (*o10));
+        if (jn > 1) {
+          float s01 = __riscv_vfmv_f_s_f32m1_f32(
+              __riscv_vfredusum_vs_f32m4_f32m1(c01, zero, vl));
+          float s11 = __riscv_vfmv_f_s_f32m1_f32(
+              __riscv_vfredusum_vs_f32m4_f32m1(c11, zero, vl));
+          float* o01 = C + static_cast<size_t>(i) + static_cast<size_t>(j + 1) * ldc;
+          float* o11 = C + static_cast<size_t>(i + 1) + static_cast<size_t>(j + 1) * ldc;
+          *o01 = s01 + (beta == 0.0f ? 0.0f : beta * (*o01));
+          *o11 = s11 + (beta == 0.0f ? 0.0f : beta * (*o11));
+        }
+      }
+      for (; i < m; ++i) {
+        const uint16_t* a0 = A + static_cast<size_t>(i) * lda;
+        auto c00 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        auto c01 = c00;
+        for (int kk = 0; kk < k; kk += 16) {
+          auto bv0 = __riscv_vle16_v_bf16m2(
+              reinterpret_cast<const __bf16*>(b0 + kk), vl);
+          auto av0 = __riscv_vle16_v_bf16m2(
+              reinterpret_cast<const __bf16*>(a0 + kk), vl);
+          c00 = __riscv_vfwmaccbf16_vv_f32m4_tu(c00, av0, bv0, vl);
+          if (jn > 1) {
+            auto bv1 = __riscv_vle16_v_bf16m2(
+                reinterpret_cast<const __bf16*>(b1 + kk), vl);
+            c01 = __riscv_vfwmaccbf16_vv_f32m4_tu(c01, av0, bv1, vl);
+          }
+        }
+        float s00 = __riscv_vfmv_f_s_f32m1_f32(
+            __riscv_vfredusum_vs_f32m4_f32m1(c00, zero, vl));
+        float* o00 = C + static_cast<size_t>(i) + static_cast<size_t>(j) * ldc;
+        *o00 = s00 + (beta == 0.0f ? 0.0f : beta * (*o00));
+        if (jn > 1) {
+          float s01 = __riscv_vfmv_f_s_f32m1_f32(
+              __riscv_vfredusum_vs_f32m4_f32m1(c01, zero, vl));
+          float* o01 = C + static_cast<size_t>(i) + static_cast<size_t>(j + 1) * ldc;
+          *o01 = s01 + (beta == 0.0f ? 0.0f : beta * (*o01));
+        }
       }
     }
     return;
@@ -250,6 +343,177 @@ inline void riscv_sbgemm(char transa, char transb, int m, int n, int k,
       *out = alpha * sum + (beta == 0.0f ? 0.0f : beta * (*out));
     }
   }
+}
+
+
+// C = A @ B with B lower triangular (B[kk + j*ldb] == 0 for kk > j).
+inline void riscv_sbgemm_nn_tri_b_lower(int n, int k, const uint16_t* A,
+                                        int lda, const uint16_t* B, int ldb,
+                                        float beta, float* C, int ldc) {
+  const size_t vl = 32;
+  int j0 = 0;
+  for (; j0 + 3 <= n; j0 += 3) {
+    const int kend = std::min(k, j0 + 3);
+    for (int mb = 0; mb < 128; mb += 32) {
+      vfloat32m8_t acc0 = __riscv_vfmv_v_f_f32m8(0.0f, vl);
+      vfloat32m8_t acc1 = acc0, acc2 = acc0;
+      if (beta == 1.0f) {
+        acc0 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0) * ldc + mb, vl);
+        acc1 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0 + 1) * ldc + mb, vl);
+        acc2 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0 + 2) * ldc + mb, vl);
+      }
+      for (int kk = 0; kk < kend; ++kk) {
+        auto av = __riscv_vle16_v_bf16m4(
+            reinterpret_cast<const __bf16*>(
+                A + static_cast<size_t>(kk) * lda + mb), vl);
+        const uint16_t b0 = B[static_cast<size_t>(kk) + static_cast<size_t>(j0) * ldb];
+        const uint16_t b1 = B[static_cast<size_t>(kk) + static_cast<size_t>(j0 + 1) * ldb];
+        const uint16_t b2 = B[static_cast<size_t>(kk) + static_cast<size_t>(j0 + 2) * ldb];
+        acc0 = __riscv_vfwmaccbf16_vf_f32m8(
+            acc0, *reinterpret_cast<const __bf16*>(&b0), av, vl);
+        acc1 = __riscv_vfwmaccbf16_vf_f32m8(
+            acc1, *reinterpret_cast<const __bf16*>(&b1), av, vl);
+        acc2 = __riscv_vfwmaccbf16_vf_f32m8(
+            acc2, *reinterpret_cast<const __bf16*>(&b2), av, vl);
+      }
+      __riscv_vse32_v_f32m8(C + static_cast<size_t>(j0) * ldc + mb, acc0, vl);
+      __riscv_vse32_v_f32m8(C + static_cast<size_t>(j0 + 1) * ldc + mb, acc1, vl);
+      __riscv_vse32_v_f32m8(C + static_cast<size_t>(j0 + 2) * ldc + mb, acc2, vl);
+    }
+  }
+  for (; j0 < n; ++j0) {
+    const int kend = std::min(k, j0 + 1);
+    for (int mb = 0; mb < 128; mb += 32) {
+      vfloat32m8_t acc0 = __riscv_vfmv_v_f_f32m8(0.0f, vl);
+      if (beta == 1.0f) {
+        acc0 = __riscv_vle32_v_f32m8(C + static_cast<size_t>(j0) * ldc + mb, vl);
+      }
+      for (int kk = 0; kk < kend; ++kk) {
+        auto av = __riscv_vle16_v_bf16m4(
+            reinterpret_cast<const __bf16*>(
+                A + static_cast<size_t>(kk) * lda + mb), vl);
+        const uint16_t b0 = B[static_cast<size_t>(kk) + static_cast<size_t>(j0) * ldb];
+        acc0 = __riscv_vfwmaccbf16_vf_f32m8(
+            acc0, *reinterpret_cast<const __bf16*>(&b0), av, vl);
+      }
+      __riscv_vse32_v_f32m8(C + static_cast<size_t>(j0) * ldc + mb, acc0, vl);
+    }
+  }
+}
+
+// C[i + j*ldc] = A_row_i . B_row_j for causal entries i <= j (i.e. the
+// lower triangle of row-major attn[row=j][col=i]). k%16==0, alpha=1, beta=0.
+inline void riscv_sbgemm_tn_causal_lower(int m, int n, int k,
+                                         const uint16_t* A, int lda,
+                                         const uint16_t* B, int ldb,
+                                         float* C, int ldc) {
+  const size_t vl = 16;
+  const auto zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+  auto dot2 = [&](int i, const uint16_t* b0, const uint16_t* b1,
+                  float* o0, float* o1) {
+    const uint16_t* a0 = A + static_cast<size_t>(i) * lda;
+    auto c0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+    auto c1 = c0;
+    for (int kk = 0; kk < k; kk += 16) {
+      auto bv0 = __riscv_vle16_v_bf16m2(
+          reinterpret_cast<const __bf16*>(b0 + kk), vl);
+      auto av0 = __riscv_vle16_v_bf16m2(
+          reinterpret_cast<const __bf16*>(a0 + kk), vl);
+      c0 = __riscv_vfwmaccbf16_vv_f32m4_tu(c0, av0, bv0, vl);
+      if (b1 != nullptr) {
+        auto bv1 = __riscv_vle16_v_bf16m2(
+            reinterpret_cast<const __bf16*>(b1 + kk), vl);
+        c1 = __riscv_vfwmaccbf16_vv_f32m4_tu(c1, av0, bv1, vl);
+      }
+    }
+    *o0 = __riscv_vfmv_f_s_f32m1_f32(
+        __riscv_vfredusum_vs_f32m4_f32m1(c0, zero, vl));
+    if (b1 != nullptr)
+      *o1 = __riscv_vfmv_f_s_f32m1_f32(
+          __riscv_vfredusum_vs_f32m4_f32m1(c1, zero, vl));
+  };
+  auto single_col = [&](int j) {
+    const uint16_t* b0 = B + static_cast<size_t>(j) * ldb;
+    const int lim = std::min(j, m - 1);
+    int i = 0;
+    for (; i + 1 <= lim; i += 2) {
+      const uint16_t* a0 = A + static_cast<size_t>(i) * lda;
+      const uint16_t* a1 = A + static_cast<size_t>(i + 1) * lda;
+      auto c0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+      auto c1 = c0;
+      for (int kk = 0; kk < k; kk += 16) {
+        auto bv = __riscv_vle16_v_bf16m2(
+            reinterpret_cast<const __bf16*>(b0 + kk), vl);
+        auto av0 = __riscv_vle16_v_bf16m2(
+            reinterpret_cast<const __bf16*>(a0 + kk), vl);
+        auto av1 = __riscv_vle16_v_bf16m2(
+            reinterpret_cast<const __bf16*>(a1 + kk), vl);
+        c0 = __riscv_vfwmaccbf16_vv_f32m4_tu(c0, av0, bv, vl);
+        c1 = __riscv_vfwmaccbf16_vv_f32m4_tu(c1, av1, bv, vl);
+      }
+      C[static_cast<size_t>(i) + static_cast<size_t>(j) * ldc] =
+          __riscv_vfmv_f_s_f32m1_f32(
+              __riscv_vfredusum_vs_f32m4_f32m1(c0, zero, vl));
+      C[static_cast<size_t>(i + 1) + static_cast<size_t>(j) * ldc] =
+          __riscv_vfmv_f_s_f32m1_f32(
+              __riscv_vfredusum_vs_f32m4_f32m1(c1, zero, vl));
+    }
+    if (i <= lim) {
+      dot2(i, b0, nullptr,
+           C + static_cast<size_t>(i) + static_cast<size_t>(j) * ldc,
+           nullptr);
+    }
+  };
+  int j = 0;
+  for (; j + 1 < n; j += 2) {
+    const uint16_t* b0 = B + static_cast<size_t>(j) * ldb;
+    const uint16_t* b1 = B + static_cast<size_t>(j + 1) * ldb;
+    // common rows 0..j-1 for both columns (j is even, so all pairs)
+    for (int i = 0; i + 1 < j && i + 1 < m; i += 2) {
+      const uint16_t* a0 = A + static_cast<size_t>(i) * lda;
+      const uint16_t* a1 = A + static_cast<size_t>(i + 1) * lda;
+      auto c00 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+      auto c01 = c00, c10 = c00, c11 = c00;
+      for (int kk = 0; kk < k; kk += 16) {
+        auto bv0 = __riscv_vle16_v_bf16m2(
+            reinterpret_cast<const __bf16*>(b0 + kk), vl);
+        auto bv1 = __riscv_vle16_v_bf16m2(
+            reinterpret_cast<const __bf16*>(b1 + kk), vl);
+        auto av0 = __riscv_vle16_v_bf16m2(
+            reinterpret_cast<const __bf16*>(a0 + kk), vl);
+        auto av1 = __riscv_vle16_v_bf16m2(
+            reinterpret_cast<const __bf16*>(a1 + kk), vl);
+        c00 = __riscv_vfwmaccbf16_vv_f32m4_tu(c00, av0, bv0, vl);
+        c01 = __riscv_vfwmaccbf16_vv_f32m4_tu(c01, av0, bv1, vl);
+        c10 = __riscv_vfwmaccbf16_vv_f32m4_tu(c10, av1, bv0, vl);
+        c11 = __riscv_vfwmaccbf16_vv_f32m4_tu(c11, av1, bv1, vl);
+      }
+      C[static_cast<size_t>(i) + static_cast<size_t>(j) * ldc] =
+          __riscv_vfmv_f_s_f32m1_f32(
+              __riscv_vfredusum_vs_f32m4_f32m1(c00, zero, vl));
+      C[static_cast<size_t>(i + 1) + static_cast<size_t>(j) * ldc] =
+          __riscv_vfmv_f_s_f32m1_f32(
+              __riscv_vfredusum_vs_f32m4_f32m1(c10, zero, vl));
+      C[static_cast<size_t>(i) + static_cast<size_t>(j + 1) * ldc] =
+          __riscv_vfmv_f_s_f32m1_f32(
+              __riscv_vfredusum_vs_f32m4_f32m1(c01, zero, vl));
+      C[static_cast<size_t>(i + 1) + static_cast<size_t>(j + 1) * ldc] =
+          __riscv_vfmv_f_s_f32m1_f32(
+              __riscv_vfredusum_vs_f32m4_f32m1(c11, zero, vl));
+    }
+    // row i = j: both columns; row i = j+1: column j+1 diagonal
+    if (j < m) {
+      dot2(j, b0, b1,
+           C + static_cast<size_t>(j) + static_cast<size_t>(j) * ldc,
+           C + static_cast<size_t>(j) + static_cast<size_t>(j + 1) * ldc);
+    }
+    if (j + 1 < m) {
+      dot2(j + 1, b1, nullptr,
+           C + static_cast<size_t>(j + 1) + static_cast<size_t>(j + 1) * ldc,
+           nullptr);
+    }
+  }
+  if (j < n) single_col(j);
 }
 
 }  // namespace vllm_riscv_gemm

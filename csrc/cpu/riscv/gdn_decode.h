@@ -25,30 +25,35 @@ inline void store_bf16(uint16_t* out, vfloat32m8_t value, size_t vl) {
                         vl);
 }
 
-// One head in [K, V] order. Each lane walks the K dimension in the same order
-// as the generic recurrence, with the same FP32 fused multiply-adds.
+// One head in [K, V] order. The state recurrence keeps the original FP32
+// order; the output accumulates q^T(decay*s) in the first pass and adds
+// (q.k)*delta, avoiding a second output dependency in the state pass.
 inline void update_head(const float* q, const float* k, const uint16_t* v,
                         float decay, float beta, float scale, float* state,
                         uint16_t* out) {
+  float qk = 0.0f;
+  for (int row = 0; row < kHeadDim; ++row) qk += q[row] * k[row];
   for (int col = 0; col < kHeadDim;) {
     const size_t vl = __riscv_vsetvl_e32m8(kHeadDim - col);
     auto prediction = __riscv_vfmv_v_f_f32m8(0.0f, vl);
+    auto qdot = __riscv_vfmv_v_f_f32m8(0.0f, vl);
     for (int row = 0; row < kHeadDim; ++row) {
       auto s = __riscv_vle32_v_f32m8(state + row * kHeadDim + col, vl);
       s = __riscv_vfmul_vf_f32m8(s, decay, vl);
       prediction = __riscv_vfmacc_vf_f32m8(prediction, k[row], s, vl);
+      qdot = __riscv_vfmacc_vf_f32m8(qdot, q[row], s, vl);
     }
     auto delta = __riscv_vfsub_vv_f32m8(load_bf16(v + col, vl), prediction, vl);
     delta = __riscv_vfmul_vf_f32m8(delta, beta, vl);
+    auto output = __riscv_vfmul_vf_f32m8(delta, qk, vl);
+    output = __riscv_vfadd_vv_f32m8(output, qdot, vl);
+    output = __riscv_vfmul_vf_f32m8(output, scale, vl);
 
-    auto output = __riscv_vfmv_v_f_f32m8(0.0f, vl);
     for (int row = 0; row < kHeadDim; ++row) {
       auto* dst = state + row * kHeadDim + col;
       auto s = __riscv_vle32_v_f32m8(dst, vl);
       auto correction = __riscv_vfmul_vf_f32m8(delta, k[row], vl);
       s = __riscv_vfmacc_vf_f32m8(correction, decay, s, vl);
-      auto term = __riscv_vfmul_vf_f32m8(s, q[row], vl);
-      output = __riscv_vfmacc_vf_f32m8(output, scale, term, vl);
       __riscv_vse32_v_f32m8(dst, s, vl);
     }
     store_bf16(out + col, output, vl);

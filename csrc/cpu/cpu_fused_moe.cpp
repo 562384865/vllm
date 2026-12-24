@@ -22,6 +22,8 @@
 #if defined(__riscv_zvfbfwma)
 #include "cpu/riscv/moe_reduce.h"
 #include "cpu/riscv/moe_router.h"
+#include "cpu/riscv/narrow_bf16.h"
+#include "cpu/riscv/qwen_lossless_ffn.h"
 #include "cpu/riscv/moe_softmax.h"
 #include "cpu/riscv/swiglu.h"
 #endif
@@ -139,6 +141,8 @@ struct SharedExpert {
   const uint16_t* gate_up;
   const uint16_t* down;
   float sigmoid;
+  const vllm::riscv::LosslessBf16Gemv* lossless_gate_up = nullptr;
+  const vllm::riscv::LosslessBf16Gemv* lossless_down = nullptr;
 };
 
 inline float qwen_shared_sigmoid(float gate) {
@@ -155,10 +159,32 @@ struct QwenFfnRouting {
   vllm::riscv::QwenRouterGate projection;
   float gate = 0;
   bool ready = false;
+  bool narrow;
 
   QwenFfnRouting(const uint16_t* input, const uint16_t* router,
-                 const uint16_t* shared_gate)
-      : projection{input, router, shared_gate, logits, {}} {}
+                 const uint16_t* shared_gate, bool narrow)
+      : projection{input, router, shared_gate, logits, {}}, narrow(narrow) {}
+
+  void project(int64_t task) {
+    if (!narrow) {
+      projection.project(task);
+      return;
+    }
+    constexpr int64_t cols = vllm::riscv::kNarrowBf16Tile;
+    constexpr int64_t hidden = vllm::riscv::QwenRouterGate::kHidden;
+    constexpr int64_t parts = vllm::riscv::QwenRouterGate::kSharedParts;
+    constexpr int64_t chunk = hidden / parts;
+    vllm::riscv::packed_outer8_2048(projection.input,
+                                   projection.router + task * cols * hidden,
+                                   logits + task * cols);
+    if (task < parts) {
+      const int64_t start = task * chunk;
+      vllm::riscv::packed_bf16_row1_partial(
+          projection.input + start,
+          projection.shared_gate + start * vllm::riscv::kPackTile,
+          1, chunk, &projection.partials[task].value);
+    }
+  }
 
   void select() {
     gate = projection.finish_gate();
@@ -210,6 +236,12 @@ inline void shared_outer_tile(const uint16_t* x, const uint16_t* weights,
                                  reinterpret_cast<uint16_t*>(out));
 }
 
+inline void shared_outer_tile_lossless(
+    const uint16_t* x, const vllm::riscv::LosslessBf16Gemv& weights,
+    int64_t column, c10::BFloat16* out) {
+  weights.project_tile_to(x, column, reinterpret_cast<uint16_t*>(out));
+}
+
 // Single-token MoE: one parallel region for W13+SwiGLU, W2 and the weighted
 // reduction, scheduling only the active top-k experts.
 template <typename scalar_t, typename gemm_t>
@@ -220,7 +252,9 @@ bool fused_moe_single_token(
     const int32_t expert_num, const int32_t topk_num, const int32_t hidden,
     const int32_t inter, const bool skip_weighted,
     const scalar_t* __restrict__ extra = nullptr,
-    SharedExpert* shared = nullptr, QwenFfnRouting* routing = nullptr) {
+    SharedExpert* shared = nullptr, QwenFfnRouting* routing = nullptr,
+    const vllm::riscv::LosslessExpertDown* packed_down = nullptr,
+    const vllm::riscv::LosslessExpertGateUp* packed_gate_up = nullptr) {
   constexpr int32_t kTile = gemm_t::NSize;  // 32 columns per gemm call
   constexpr int32_t kTaskCols = 32;         // columns per scheduled task
   constexpr int32_t kGroup = gemm_t::WeightOCGroupSize;
@@ -239,6 +273,27 @@ bool fused_moe_single_token(
   static thread_local std::vector<const float*> routed_rows;
   static thread_local std::vector<c10::BFloat16> shared_act;
   static thread_local std::vector<c10::BFloat16> shared_out;
+  static thread_local std::vector<float> w13_gate_buf;
+  static thread_local std::vector<float> w13_up_buf;
+  static thread_local std::vector<c10::BFloat16> shared_gate_buf;
+  static thread_local std::vector<c10::BFloat16> shared_up_buf;
+  const bool split_w13 = distribute_shared && packed_gate_up &&
+                         shared->lossless_gate_up != nullptr;
+  if (split_w13) {
+    const size_t w13_need = static_cast<size_t>(topk_num) * inter;
+    if (w13_gate_buf.size() < w13_need) {
+      w13_gate_buf.resize(w13_need);
+      w13_up_buf.resize(w13_need);
+    }
+    if (shared_gate_buf.size() < static_cast<size_t>(inter)) {
+      shared_gate_buf.resize(inter);
+      shared_up_buf.resize(inter);
+    }
+  }
+  auto* w13_gate_ptr = w13_gate_buf.data();
+  auto* w13_up_ptr = w13_up_buf.data();
+  auto* shared_gate_ptr = shared_gate_buf.data();
+  auto* shared_up_ptr = shared_up_buf.data();
   const size_t act_need = static_cast<size_t>(topk_num) * inter;
   const size_t down_need = static_cast<size_t>(topk_num) * hidden;
   if (act.size() < act_need) act.resize(act_need);
@@ -274,19 +329,31 @@ bool fused_moe_single_token(
   const auto routed_down = [&](int32_t slot, int32_t col, int32_t width, float* dst) {
     const int32_t expert = topk_id[slot];
     if (expert < 0 || expert >= expert_num) return false;
+    auto* activation = act_ptr + static_cast<int64_t>(slot) * inter;
+    if (packed_down && width == kSharedTile) {
+      (*packed_down)[expert].project_tile_moe(
+          reinterpret_cast<const uint16_t*>(activation), col, dst);
+      return true;
+    }
     const auto* base = w2 + static_cast<int64_t>(expert) * hidden * inter;
     gemm_t gemm;
     for (int32_t c = 0; c < width; c += kTile) {
       gemm.gemm(
-          act_ptr + static_cast<int64_t>(slot) * inter,
+          activation,
           const_cast<scalar_t*>(base + static_cast<int64_t>(col + c) * inter),
           dst + c, 1, inter, inter, kGroup * inter, kTile, false);
     }
     return true;
   };
   const auto shared_down = [&](int64_t col, c10::BFloat16* dst) {
-    shared_outer_tile(reinterpret_cast<const uint16_t*>(shared_act_ptr),
-                      shared->down, col, inter, dst);
+    if (shared->lossless_down) {
+      shared_outer_tile_lossless(
+          reinterpret_cast<const uint16_t*>(shared_act_ptr),
+          *shared->lossless_down, col, dst);
+    } else {
+      shared_outer_tile(reinterpret_cast<const uint16_t*>(shared_act_ptr),
+                        shared->down, col, inter, dst);
+    }
     vllm::riscv::scale_moe_bf16(reinterpret_cast<uint16_t*>(dst),
                                kSharedTile, shared->sigmoid);
   };
@@ -295,6 +362,54 @@ bool fused_moe_single_token(
     alignas(64) float gbuf[kTile];
     alignas(64) float ubuf[kTile];
 
+    if (split_w13) {
+      const int32_t routed_w13_tasks = topk_num * tiles13 * 2;
+      const int32_t shared_w13_tasks = tiles13 * 2;
+      const int32_t total_w13_tasks = routed_w13_tasks + shared_w13_tasks;
+      const auto* x_bits = reinterpret_cast<const uint16_t*>(input);
+      #pragma omp for schedule(static)
+      for (int32_t task = 0; task < total_w13_tasks; ++task) {
+        if (task < routed_w13_tasks) {
+          const int32_t p = task / (2 * tiles13);
+          const int32_t local = task % (2 * tiles13);
+          const bool is_up = (local & 1) != 0;
+          const int32_t j = (local >> 1) * kTile;
+          const int32_t e = topk_id[p];
+          if (e < 0 || e >= expert_num) continue;
+          const int32_t col = is_up ? inter + j : j;
+          float* dst = (is_up ? w13_up_ptr : w13_gate_ptr) +
+                       static_cast<int64_t>(p) * inter + j;
+          (*packed_gate_up)[e].project_tile32_moe(x_bits, col, dst);
+        } else {
+          const int32_t local = task - routed_w13_tasks;
+          const bool is_up = (local & 1) != 0;
+          const int32_t j = (local >> 1) * kTile;
+          const int32_t col = is_up ? inter + j : j;
+          uint16_t* dst = reinterpret_cast<uint16_t*>(
+              (is_up ? shared_up_ptr : shared_gate_ptr) + j);
+          shared->lossless_gate_up->project_tile32_to(x_bits, col, dst);
+        }
+      }
+      const int32_t routed_swiglu_tasks = topk_num * tiles13;
+      const int32_t total_swiglu_tasks = routed_swiglu_tasks + shared_up_tasks;
+      #pragma omp for schedule(static)
+      for (int32_t task = 0; task < total_swiglu_tasks; ++task) {
+        if (task < routed_swiglu_tasks) {
+          const int32_t p = task / tiles13;
+          const int32_t j = (task % tiles13) * kTile;
+          const int32_t e = topk_id[p];
+          if (e < 0 || e >= expert_num) continue;
+          routed_swiglu(
+              w13_gate_ptr + static_cast<int64_t>(p) * inter + j,
+              w13_up_ptr + static_cast<int64_t>(p) * inter + j,
+              act_ptr + static_cast<int64_t>(p) * inter + j, kTile);
+        } else {
+          const int64_t col = (task - routed_swiglu_tasks) * kSharedTile;
+          shared_swiglu(shared_gate_ptr + col, shared_up_ptr + col,
+                        shared_act_ptr + col, kSharedTile);
+        }
+      }
+    } else {
     #pragma omp for schedule(static)
     for (int32_t ordinal = 0; ordinal < up_work; ++ordinal) {
       const int32_t task = distribute_shared
@@ -307,8 +422,14 @@ bool fused_moe_single_token(
         const int64_t col = (task - routed_up_tasks) * kSharedTile;
         const auto* x_bits = reinterpret_cast<const uint16_t*>(input);
         alignas(64) c10::BFloat16 gate[kSharedTile], up[kSharedTile];
-        shared_outer_tile(x_bits, shared->gate_up, col, hidden, gate);
-        shared_outer_tile(x_bits, shared->gate_up, inter + col, hidden, up);
+        if (shared->lossless_gate_up) {
+          shared_outer_tile_lossless(x_bits, *shared->lossless_gate_up, col, gate);
+          shared_outer_tile_lossless(x_bits, *shared->lossless_gate_up,
+                                     inter + col, up);
+        } else {
+          shared_outer_tile(x_bits, shared->gate_up, col, hidden, gate);
+          shared_outer_tile(x_bits, shared->gate_up, inter + col, hidden, up);
+        }
         shared_swiglu(gate, up, shared_act_ptr + col, kSharedTile);
         continue;
       }
@@ -316,6 +437,14 @@ bool fused_moe_single_token(
       const int32_t j = (task % tiles13) * kTile;
       const int32_t e = topk_id[p];
       if (e < 0 || e >= expert_num) continue;
+      if (packed_gate_up) {
+        const auto* x_bits = reinterpret_cast<const uint16_t*>(input);
+        (*packed_gate_up)[e].project_tile32_moe(x_bits, j, gbuf);
+        (*packed_gate_up)[e].project_tile32_moe(x_bits, inter + j, ubuf);
+        scalar_t* arow = act_ptr + static_cast<int64_t>(p) * inter + j;
+        routed_swiglu(gbuf, ubuf, arow, kTile);
+        continue;
+      }
       const scalar_t* base =
           w13 + static_cast<int64_t>(e) * (2 * inter) * hidden;
       gemm_t gemm;
@@ -331,6 +460,7 @@ bool fused_moe_single_token(
         scalar_t* arow = act_ptr + static_cast<int64_t>(p) * inter + j + c;
         routed_swiglu(gbuf, ubuf, arow, kTile);
       }
+    }
     }
 
     if (distribute_shared) {
@@ -381,7 +511,7 @@ bool fused_moe_single_token(
     if (routing) {
       #pragma omp for schedule(static)
       for (int64_t task = 0; task < vllm::riscv::QwenRouterGate::kTasks; ++task) {
-        routing->projection.project(task);
+        routing->project(task);
       }
       #pragma omp master
       {
@@ -1213,7 +1343,8 @@ static void qwen_shared_routed_single_token_impl(
     const at::Tensor& shared_down_w, const at::Tensor& shared_gate_w,
     const at::Tensor& w13, const at::Tensor& w2, const at::Tensor& topk_weights,
     const at::Tensor& topk_ids, std::optional<float> precomputed_gate,
-    at::Tensor& out) {
+    at::Tensor& out, const vllm::riscv::LosslessExpertDown* packed_down = nullptr,
+    const vllm::riscv::LosslessExpertGateUp* packed_gate_up = nullptr) {
   TORCH_CHECK(
       x.dim() == 2 && x.size(0) == 1 && x.scalar_type() == at::kBFloat16,
       "qwen_shared_routed_single_token expects BF16 [1, H] input");
@@ -1236,8 +1367,9 @@ static void qwen_shared_routed_single_token_impl(
               "qwen_shared_routed_single_token output shape mismatch");
 
   const at::Tensor xc = x.contiguous();
-  const at::Tensor w13c = w13.contiguous();
-  const at::Tensor w2c = w2.contiguous();
+  const at::Tensor w13c =
+      packed_gate_up ? at::Tensor() : w13.contiguous();
+  const at::Tensor w2c = packed_down ? at::Tensor() : w2.contiguous();
   const at::Tensor tw = topk_weights.contiguous();
   const at::Tensor ti = topk_ids.contiguous();
 
@@ -1269,12 +1401,13 @@ static void qwen_shared_routed_single_token_impl(
   using gemm_t = cpu_micro_gemm::MicroGemm<cpu_utils::ISA::VEC, c10::BFloat16>;
   fused_moe_single_token<c10::BFloat16, gemm_t>(
       out.data_ptr<c10::BFloat16>(), xc.data_ptr<c10::BFloat16>(),
-      w13c.data_ptr<c10::BFloat16>(), w2c.data_ptr<c10::BFloat16>(),
+      packed_gate_up ? nullptr : w13c.data_ptr<c10::BFloat16>(),
+      packed_down ? nullptr : w2c.data_ptr<c10::BFloat16>(),
       tw.data_ptr<float>(), ti.data_ptr<int32_t>(),
       static_cast<int32_t>(experts), static_cast<int32_t>(topk_weights.numel()),
       static_cast<int32_t>(hidden), static_cast<int32_t>(inter), false,
       joint ? nullptr : shared.data_ptr<at::BFloat16>(),
-      joint ? &weights : nullptr);
+      joint ? &weights : nullptr, nullptr, packed_down, packed_gate_up);
 }
 
 void qwen_shared_routed_single_token(
@@ -1313,7 +1446,7 @@ bool can_fuse_qwen_top8(const at::Tensor& x, const at::Tensor& gate_w,
                        const at::Tensor& shared_gu_w,
                        const at::Tensor& shared_down_w,
                        const at::Tensor& shared_gate_w, const at::Tensor& w13,
-                       const at::Tensor& w2) {
+                       const at::Tensor& w2, bool packed_both = false) {
   constexpr int64_t kExperts = vllm::riscv::QwenRouterGate::kExperts;
   constexpr int64_t kHidden = vllm::riscv::QwenRouterGate::kHidden;
   constexpr int64_t kTile = vllm::riscv::kPackTile;
@@ -1325,10 +1458,19 @@ bool can_fuse_qwen_top8(const at::Tensor& x, const at::Tensor& gate_w,
     return false;
   }
   const int64_t inter = w2.size(2);
-  return inter > 0 && inter % kTile == 0 &&
-         qwen_dense_bf16(w13, {kExperts, 2 * inter, kHidden}) &&
-         qwen_dense_bf16(w2, {kExperts, kHidden, inter}) &&
-         qwen_packed_matrix(gate_w, kExperts, kHidden) &&
+  if (!(inter > 0 && inter % kTile == 0)) {
+    return false;
+  }
+  if (!packed_both &&
+      (!qwen_dense_bf16(w13, {kExperts, 2 * inter, kHidden}) ||
+       !qwen_dense_bf16(w2, {kExperts, kHidden, inter}))) {
+    return false;
+  }
+  const bool router_ok =
+      qwen_packed_matrix(gate_w, kExperts, kHidden) ||
+      qwen_dense_bf16(gate_w, {kThreads, kHidden,
+                               vllm::riscv::kNarrowBf16Tile});
+  return router_ok &&
          qwen_packed_matrix(shared_gate_w, kTile, kHidden) &&
          qwen_packed_matrix(shared_gu_w, 2 * inter, kHidden) &&
          qwen_packed_matrix(shared_down_w, kHidden, inter);
@@ -1338,7 +1480,11 @@ void run_fused_qwen_top8(const at::Tensor& x, const at::Tensor& gate_w,
                         const at::Tensor& shared_gu_w,
                         const at::Tensor& shared_down_w,
                         const at::Tensor& shared_gate_w, const at::Tensor& w13,
-                        const at::Tensor& w2, at::Tensor& out) {
+                        const at::Tensor& w2, at::Tensor& out,
+                        const vllm::riscv::LosslessExpertDown* packed_down = nullptr,
+                        const vllm::riscv::LosslessExpertGateUp* packed_gate_up = nullptr,
+                        const vllm::riscv::LosslessBf16Gemv* shared_gate_up = nullptr,
+                        const vllm::riscv::LosslessBf16Gemv* shared_down = nullptr) {
   constexpr int64_t kExperts = vllm::riscv::QwenRouterGate::kExperts;
   constexpr int64_t kHidden = vllm::riscv::QwenRouterGate::kHidden;
   constexpr int64_t kTopK = QwenFfnRouting::kTopK;
@@ -1346,15 +1492,21 @@ void run_fused_qwen_top8(const at::Tensor& x, const at::Tensor& gate_w,
   const auto bits = [](const at::Tensor& tensor) {
     return reinterpret_cast<const uint16_t*>(tensor.const_data_ptr());
   };
-  QwenFfnRouting routing(bits(x), bits(gate_w), bits(shared_gate_w));
-  SharedExpert shared{bits(shared_gu_w), bits(shared_down_w), 0.0f};
+  const bool narrow = gate_w.dim() == 3 && gate_w.size(2) ==
+      vllm::riscv::kNarrowBf16Tile;
+  QwenFfnRouting routing(bits(x), bits(gate_w), bits(shared_gate_w), narrow);
+  SharedExpert shared{bits(shared_gu_w), bits(shared_down_w), 0.0f,
+                      shared_gate_up, shared_down};
   using bf16 = c10::BFloat16;
   using gemm_t = cpu_micro_gemm::MicroGemm<cpu_utils::ISA::VEC, bf16>;
+  const bf16* w13_ptr =
+      packed_gate_up ? nullptr : w13.const_data_ptr<bf16>();
+  const bf16* w2_ptr = packed_down ? nullptr : w2.const_data_ptr<bf16>();
   if (fused_moe_single_token<bf16, gemm_t>(
           out.data_ptr<bf16>(), x.const_data_ptr<bf16>(),
-          w13.const_data_ptr<bf16>(), w2.const_data_ptr<bf16>(),
+          w13_ptr, w2_ptr,
           routing.weights, routing.ids, kExperts, kTopK, kHidden, inter,
-          false, nullptr, &shared, &routing)) {
+          false, nullptr, &shared, &routing, packed_down, packed_gate_up)) {
     return;
   }
   // The RVV softmax guard requested the original BF16 ATen result.
@@ -1362,7 +1514,8 @@ void run_fused_qwen_top8(const at::Tensor& x, const at::Tensor& gate_w,
   auto ids = at::from_blob(routing.ids, {1, kTopK}, x.options().dtype(at::kInt));
   auto weights = at::softmax(selected, -1).to(at::kFloat);
   qwen_shared_routed_single_token_impl(x, shared_gu_w, shared_down_w,
-      shared_gate_w, w13, w2, weights, ids, routing.gate, out);
+      shared_gate_w, w13, w2, weights, ids, routing.gate, out,
+      packed_down, packed_gate_up);
 }
 
 std::optional<at::Tensor> try_qwen_shared_routed_top8_single_token(
@@ -1373,13 +1526,52 @@ std::optional<at::Tensor> try_qwen_shared_routed_top8_single_token(
                          w13, w2)) {
     return std::nullopt;
   }
-  auto out = at::empty_like(x);
+  static thread_local at::Tensor out_cache;
+  if (!out_cache.defined() || out_cache.scalar_type() != x.scalar_type() ||
+      out_cache.sizes() != x.sizes() || out_cache.device() != x.device()) {
+    out_cache = at::empty_like(x);
+  }
+  auto& out = out_cache;
   run_fused_qwen_top8(x, gate_w, shared_gu_w, shared_down_w, shared_gate_w,
                      w13, w2, out);
   return out;
 }
 
 }  // namespace
+
+std::optional<at::Tensor> vllm::riscv::try_qwen_top8_lossless_weights(
+    const at::Tensor& x, const at::Tensor& gate_w, const at::Tensor& shared_gu_w,
+    const at::Tensor& shared_down_w, const at::Tensor& shared_gate_w,
+    const at::Tensor& w13, const at::Tensor& w2,
+    const LosslessExpertGateUp* gate_up, const LosslessExpertDown* down,
+    const LosslessBf16Gemv* shared_gate_up, const LosslessBf16Gemv* shared_down) {
+  const bool packed_both = gate_up && down;
+  if ((!gate_up && !down) ||
+      !can_fuse_qwen_top8(x, gate_w, shared_gu_w, shared_down_w, shared_gate_w,
+                         w13, w2, packed_both) ||
+      w2.size(2) != 512 || (down && down->size() != 256) ||
+      (gate_up && gate_up->size() != 256)) {
+    return std::nullopt;
+  }
+  static thread_local at::Tensor out_cache;
+  if (!out_cache.defined() || out_cache.scalar_type() != x.scalar_type() ||
+      out_cache.sizes() != x.sizes() || out_cache.device() != x.device()) {
+    out_cache = at::empty_like(x);
+  }
+  auto& out = out_cache;
+  run_fused_qwen_top8(x, gate_w, shared_gu_w, shared_down_w, shared_gate_w,
+                     w13, w2, out, down, gate_up, shared_gate_up, shared_down);
+  return out;
+}
+
+std::optional<at::Tensor> vllm::riscv::try_qwen_top8_lossless_down(
+    const at::Tensor& x, const at::Tensor& gate_w, const at::Tensor& shared_gu_w,
+    const at::Tensor& shared_down_w, const at::Tensor& shared_gate_w,
+    const at::Tensor& w13, const at::Tensor& w2, const LosslessExpertDown& down) {
+  return try_qwen_top8_lossless_weights(
+      x, gate_w, shared_gu_w, shared_down_w, shared_gate_w, w13, w2,
+      nullptr, &down);
+}
 
 TORCH_LIBRARY_FRAGMENT(_C, qwen_rvv_ffn_ops) {
   qwen_rvv_ffn_ops.def(

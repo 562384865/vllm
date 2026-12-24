@@ -3,8 +3,10 @@
 
 #if defined(__riscv_zvfbfmin)
   #include "cpu/riscv/sigmoid_gate_bf16.h"
+  #include "cpu/riscv/moe_reduce.h"
   #if defined(__riscv_zvfbfwma)
     #include "cpu/riscv/packed_bf16.h"
+    #include "cpu/riscv/attention_lossless.h"
   #endif
 
   #include <ATen/Parallel.h>
@@ -254,9 +256,141 @@ at::Tensor riscv_sigmoid_gate_mul_bf16(const at::Tensor& x,
   return out;
 }
 
+void riscv_sigmoid_gate_mul_bf16_inplace_(at::Tensor& x,
+                                          const at::Tensor& gate) {
+  TORCH_CHECK(x.is_cpu() && gate.is_cpu() &&
+                  x.scalar_type() == at::kBFloat16 &&
+                  gate.scalar_type() == at::kBFloat16 && x.dim() == 2 &&
+                  gate.dim() == 2 && x.size(0) == gate.size(0) &&
+                  (x.size(1) == gate.size(1) || gate.size(1) == 1) &&
+                  x.is_contiguous() && gate.is_contiguous(),
+              "riscv_sigmoid_gate_mul_bf16_inplace_ expects contiguous BF16 "
+              "2D tensors");
+  if (x.numel() == 0) return;
+  if (std::fegetround() != FE_TONEAREST) {
+    x.copy_(x * at::sigmoid(gate));
+    return;
+  }
+  const auto* lut = bf16_sigmoid_table();
+  const auto* values =
+      reinterpret_cast<const __bf16*>(x.const_data_ptr<at::BFloat16>());
+  const auto* gates =
+      reinterpret_cast<const uint16_t*>(gate.const_data_ptr<at::BFloat16>());
+  auto* dst = reinterpret_cast<__bf16*>(x.mutable_data_ptr<at::BFloat16>());
+  const int64_t width = x.size(1);
+
+  if (gate.size(1) == 1) {
+    at::parallel_for(0, x.size(0), 4, [&](int64_t begin, int64_t end) {
+      for (int64_t row = begin; row < end; ++row) {
+        const auto* v = values + row * x.stride(0);
+        const auto sigmoid_bits =
+            uint32_t(lut[gates[row * gate.stride(0)]]) << 16;
+        const float sigmoid = std::bit_cast<float>(sigmoid_bits);
+        auto* result = dst + row * x.stride(0);
+        for (int64_t col = 0; col < width;) {
+          const auto vl = __riscv_vsetvl_e16m2(width - col);
+          const auto a = __riscv_vfwcvtbf16_f_f_v_f32m4(
+              __riscv_vle16_v_bf16m2(v + col, vl), vl);
+          const auto product = __riscv_vfmul_vf_f32m4(a, sigmoid, vl);
+          __riscv_vse16_v_bf16m2(
+              result + col, __riscv_vfncvtbf16_f_f_w_bf16m2(product, vl), vl);
+          col += vl;
+        }
+      }
+    });
+    return;
+  }
+
+  at::parallel_for(0, x.size(0), 4, [&](int64_t begin, int64_t end) {
+    for (int64_t row = begin; row < end; ++row) {
+      const auto* v = values + row * x.stride(0);
+      const auto* g = gates + row * gate.stride(0);
+      auto* result = dst + row * x.stride(0);
+      vllm::riscv::sigmoid_gate_bf16_row(v, g, lut, result, width);
+    }
+  });
+}
+
+void riscv_add_bf16_inplace_(at::Tensor& x, const at::Tensor& y) {
+  TORCH_CHECK(x.is_cpu() && y.is_cpu() &&
+                  x.scalar_type() == at::kBFloat16 &&
+                  y.scalar_type() == at::kBFloat16 && x.sizes() == y.sizes() &&
+                  x.is_contiguous() && y.is_contiguous(),
+              "riscv_add_bf16_inplace_ expects contiguous BF16 tensors of the "
+              "same shape");
+  if (x.numel() == 0) return;
+  const int64_t rows = x.dim() == 2 ? x.size(0) : 1;
+  const int64_t cols = x.numel() / rows;
+  const auto* yb =
+      reinterpret_cast<const uint16_t*>(y.const_data_ptr<at::BFloat16>());
+  auto* xb = reinterpret_cast<uint16_t*>(x.mutable_data_ptr<at::BFloat16>());
+  const bool parallel = rows >= 8;
+#pragma omp parallel for if (parallel)
+  for (int64_t row = 0; row < rows; ++row) {
+    const uint16_t* yp = yb + row * cols;
+    uint16_t* xp = xb + row * cols;
+    for (int64_t col = 0; col < cols;) {
+      const size_t vl = __riscv_vsetvl_e32m8(cols - col);
+      const auto a = vllm::riscv::widen_moe_bf16(
+          __riscv_vle16_v_u16m4(xp + col, vl), vl);
+      const auto b = vllm::riscv::widen_moe_bf16(
+          __riscv_vle16_v_u16m4(yp + col, vl), vl);
+      const auto sum = __riscv_vfadd_vv_f32m8(a, b, vl);
+      __riscv_vse16_v_u16m4(
+          xp + col, __riscv_vreinterpret_v_bf16m4_u16m4(
+                        __riscv_vfncvtbf16_f_f_w_bf16m4(sum, vl)),
+          vl);
+      col += static_cast<int64_t>(vl);
+    }
+  }
+}
+
 #if defined(__riscv_zvfbfwma)
-std::optional<at::Tensor> try_riscv_sigmoid_gate_project_bf16(
-    const at::Tensor& x, const at::Tensor& gate, const at::Tensor& packed) {
+at::Tensor riscv_sigmoid_gate_mul_bf16_3d(const at::Tensor& x,
+                                          const at::Tensor& gate) {
+  TORCH_CHECK(x.is_cpu() && gate.is_cpu() &&
+                  x.scalar_type() == at::kBFloat16 &&
+                  gate.scalar_type() == at::kBFloat16 && x.dim() == 2 &&
+                  x.is_contiguous() && gate.dim() == 3 &&
+                  gate.stride(2) == 1 && x.size(0) == gate.size(0) &&
+                  x.size(1) == gate.size(1) * gate.size(2),
+              "riscv_sigmoid_gate_mul_bf16_3d expects contiguous BF16 x "
+              "[T, H*D] and strided gate [T, H, D]");
+  if (std::fegetround() != FE_TONEAREST) {
+    return x * at::sigmoid(gate.reshape(x.sizes()));
+  }
+  auto out = at::empty(x.sizes(), x.options());
+  if (x.numel() == 0) return out;
+
+  const auto* lut = bf16_sigmoid_table();
+  const auto* values =
+      reinterpret_cast<const __bf16*>(x.const_data_ptr<at::BFloat16>());
+  const auto* gates =
+      reinterpret_cast<const uint16_t*>(gate.const_data_ptr<at::BFloat16>());
+  auto* dst = reinterpret_cast<__bf16*>(out.mutable_data_ptr<at::BFloat16>());
+  const int64_t rows = x.size(0);
+  const int64_t width = x.size(1);
+  const int64_t heads = gate.size(1);
+  const int64_t dim = gate.size(2);
+  const int64_t gate_row_stride = gate.stride(0);
+  const int64_t gate_head_stride = gate.stride(1);
+  at::parallel_for(0, rows, 4, [&](int64_t begin, int64_t end) {
+    for (int64_t row = begin; row < end; ++row) {
+      for (int64_t h = 0; h < heads; ++h) {
+        const int64_t offset = h * dim;
+        const auto* v = values + row * width + offset;
+        const auto* g = gates + row * gate_row_stride + h * gate_head_stride;
+        auto* result = dst + row * width + offset;
+        vllm::riscv::sigmoid_gate_bf16_row(v, g, lut, result, dim);
+      }
+    }
+  });
+  return out;
+}
+
+std::optional<at::Tensor> sigmoid_gate_project_impl(
+    const at::Tensor& x, const at::Tensor& gate, const at::Tensor& packed,
+    const vllm::riscv::LosslessBf16Gemv* output_lossless) {
   using vllm::riscv::kPackTile;
   constexpr int64_t kInput = 4096;
   constexpr int64_t kOutput = 2048;
@@ -276,7 +410,13 @@ std::optional<at::Tensor> try_riscv_sigmoid_gate_project_bf16(
   const auto* g = reinterpret_cast<const uint16_t*>(gate.const_data_ptr<at::BFloat16>());
   vllm::riscv::sigmoid_gate_bf16_row(v, g, bf16_sigmoid_table(), gated, kInput);
 
-  auto out = at::empty({1, kOutput}, x.options());
+  static thread_local at::Tensor out_cache;
+  if (!out_cache.defined() || out_cache.scalar_type() != x.scalar_type() ||
+      out_cache.sizes() != at::IntArrayRef({1, kOutput}) ||
+      out_cache.device() != x.device()) {
+    out_cache = at::empty({1, kOutput}, x.options());
+  }
+  auto& out = out_cache;
   auto* dest = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
   const auto* weights = reinterpret_cast<const uint16_t*>(
       packed.const_data_ptr<at::BFloat16>());
@@ -284,15 +424,32 @@ std::optional<at::Tensor> try_riscv_sigmoid_gate_project_bf16(
   at::parallel_for(0, kOutput / kPackTile, 1, [&](int64_t begin, int64_t end) {
     alignas(64) float scratch[kPackTile];
     for (int64_t tile = begin; tile < end; ++tile) {
-      vllm::riscv::packed_outer_columns(value, weights, kInput, tile * kPackTile,
-                                      kPackTile, {}, scratch, dest);
+      if (output_lossless) {
+        output_lossless->project_tile(value, tile * kPackTile, dest);
+      } else {
+        vllm::riscv::packed_outer_columns(value, weights, kInput, tile * kPackTile,
+                                        kPackTile, {}, scratch, dest);
+      }
     }
   });
   return out;
 }
+
+std::optional<at::Tensor> try_riscv_sigmoid_gate_project_bf16(
+    const at::Tensor& x, const at::Tensor& gate, const at::Tensor& packed) {
+  return sigmoid_gate_project_impl(x, gate, packed, nullptr);
+}
 #endif
 
 }  // namespace
+
+#if defined(__riscv_zvfbfwma)
+std::optional<at::Tensor> vllm::riscv::attn::sigmoid_gate_project(
+    const at::Tensor& x, const at::Tensor& gate, const at::Tensor& packed,
+    const LosslessBf16Gemv* output_lossless) {
+  return sigmoid_gate_project_impl(x, gate, packed, output_lossless);
+}
+#endif
 
 TORCH_LIBRARY_FRAGMENT(_C, rvv_sigmoid_gate_ops) {
 #if defined(__riscv_zvfbfwma)
@@ -307,5 +464,20 @@ TORCH_LIBRARY_FRAGMENT(_C, rvv_sigmoid_gate_ops) {
   rvv_sigmoid_gate_ops.impl("riscv_sigmoid_gate_mul_bf16",
                             c10::DispatchKey::CPU,
                             &riscv_sigmoid_gate_mul_bf16);
+  rvv_sigmoid_gate_ops.def(
+      "riscv_sigmoid_gate_mul_bf16_3d(Tensor x, Tensor gate) -> Tensor");
+  rvv_sigmoid_gate_ops.impl("riscv_sigmoid_gate_mul_bf16_3d",
+                            c10::DispatchKey::CPU,
+                            &riscv_sigmoid_gate_mul_bf16_3d);
+  rvv_sigmoid_gate_ops.def(
+      "riscv_sigmoid_gate_mul_bf16_inplace_(Tensor(a!) x, Tensor gate) -> ()");
+  rvv_sigmoid_gate_ops.impl("riscv_sigmoid_gate_mul_bf16_inplace_",
+                            c10::DispatchKey::CPU,
+                            &riscv_sigmoid_gate_mul_bf16_inplace_);
+  rvv_sigmoid_gate_ops.def(
+      "riscv_add_bf16_inplace_(Tensor(a!) x, Tensor y) -> ()");
+  rvv_sigmoid_gate_ops.impl("riscv_add_bf16_inplace_",
+                            c10::DispatchKey::CPU,
+                            &riscv_add_bf16_inplace_);
 }
 #endif

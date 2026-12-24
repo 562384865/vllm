@@ -1,6 +1,7 @@
 #include "cpu_types.hpp"
 #include "cpu/rms_norm_gated.hpp"
 #include "cpu/rms_norm_mixed.h"
+#include "cpu/riscv/residual_rms_norm.h"
 
 #if defined(__riscv_zvfbfmin)
   #include <ATen/Parallel.h>
@@ -163,6 +164,7 @@ void fused_add_rms_norm_mixed_impl(scalar_t* __restrict__ input,
     }
   }
 }
+
 template <typename scalar_t>
 void fused_add_rms_norm_mixed_out_impl(scalar_t* __restrict__ out,
                                        scalar_t* __restrict__ residual_out,
@@ -312,6 +314,37 @@ std::tuple<at::Tensor, at::Tensor> fused_add_rms_norm_mixed_out(
   return {out, residual_out};
 }
 
+void rms_norm_mixed_strided_out(at::Tensor& out, const at::Tensor& input,
+                                const at::Tensor& weight, double epsilon) {
+  TORCH_CHECK(input.is_cpu() && input.scalar_type() == at::kBFloat16 &&
+                  input.dim() == 3 && input.stride(-1) == 1 &&
+                  out.is_cpu() && out.scalar_type() == at::kBFloat16 &&
+                  out.is_contiguous() && out.sizes() == input.sizes() &&
+                  weight.is_cpu() && weight.scalar_type() == at::kFloat &&
+                  weight.is_contiguous() && weight.numel() == input.size(2),
+              "rms_norm_mixed_strided_out expects a strided CPU BF16 3D input, "
+              "contiguous output, and contiguous FP32 weight");
+  const int64_t tokens = input.size(0);
+  const int64_t heads = input.size(1);
+  const int64_t hidden = input.size(2);
+  const int64_t stride0 = input.stride(0);
+  const int64_t stride1 = input.stride(1);
+  const auto* src =
+      reinterpret_cast<const at::BFloat16*>(input.const_data_ptr());
+  auto* dst = reinterpret_cast<at::BFloat16*>(out.mutable_data_ptr());
+  const auto* w = weight.const_data_ptr<float>();
+  const float eps = static_cast<float>(epsilon);
+  const int64_t rows = tokens * heads;
+#pragma omp parallel for if (rows >= 8)
+  for (int64_t row = 0; row < rows; ++row) {
+    const int64_t t = row / heads;
+    const int64_t h = row % heads;
+    vllm::cpu::rms_norm_mixed_row(dst + row * hidden,
+                                  src + t * stride0 + h * stride1, w, eps,
+                                  static_cast<int>(hidden));
+  }
+}
+
 namespace {
 
 template <typename scalar_t, int Act>
@@ -399,22 +432,18 @@ void rms_norm_gated_strided(at::Tensor& out, const at::Tensor& input,
 
   const auto* x =
       reinterpret_cast<const __bf16*>(input.const_data_ptr<at::BFloat16>());
-  auto squares = at::empty(input.sizes(), input.options().dtype(at::kFloat));
-  auto* sq = squares.mutable_data_ptr<float>();
-  at::parallel_for(0, input.numel(), 8192, [&](int64_t begin, int64_t end) {
-    for (int64_t col = begin; col < end;) {
-      const auto vl = __riscv_vsetvl_e16m2(end - col);
-      const auto values = __riscv_vfwcvtbf16_f_f_v_f32m4(
-          __riscv_vle16_v_bf16m2(x + col, vl), vl);
-      __riscv_vse32_v_f32m4(sq + col,
-                            __riscv_vfmul_vv_f32m4(values, values, vl), vl);
-      col += vl;
-    }
-  });
-  // Keep the same FP32 reduction and inverse RMS as the Torch path.
-  const auto inv_rms = at::rsqrt(at::mean(squares, {-1}, false) + epsilon);
+  const auto* weights =
+      reinterpret_cast<const __bf16*>(weight.const_data_ptr<at::BFloat16>());
+  const auto* gates =
+      reinterpret_cast<const uint16_t*>(z.const_data_ptr<at::BFloat16>());
+  auto* dst = reinterpret_cast<__bf16*>(out.mutable_data_ptr<at::BFloat16>());
+  const int64_t heads = input.size(1);
+  const int64_t width = input.size(2);
+  const int64_t token_stride = z.stride(0);
+  const int64_t head_stride = z.stride(1);
 
-  // Store FP32 activation values until the final BF16 writeback.
+  // Preserve the exact Torch BF16 sigmoid/silu lookup used by the previous
+  // strided implementation.
   const auto gate_table = [](int64_t act) {
     const auto gates =
         at::arange(65536, at::TensorOptions().device(at::kCPU).dtype(at::kInt))
@@ -432,16 +461,80 @@ void rms_norm_gated_strided(at::Tensor& out, const at::Tensor& input,
     return silu.const_data_ptr<float>();
   }();
 
+  if (width == 128) {
+    const float eps = static_cast<float>(epsilon);
+    at::parallel_for(
+        0, input.size(0) * heads, 8, [&](int64_t begin, int64_t end) {
+          for (int64_t row = begin; row < end; ++row) {
+            const auto* values = x + row * 128;
+            const auto load_sq = [&](int64_t chunk) {
+              const auto bf = __riscv_vle16_v_bf16m1(
+                  reinterpret_cast<const __bf16*>(values + chunk * 8), 8);
+              const auto v = __riscv_vfwcvtbf16_f_f_v_f32m2(bf, 8);
+              return __riscv_vfmul_vv_f32m2(v, v, 8);
+            };
+            auto a0 = __riscv_vfmv_v_f_f32m2(0.0f, 8);
+            auto a1 = a0;
+            auto a2 = a0;
+            auto a3 = a0;
+            for (int i = 0; i < 4; ++i) {
+              const auto s0 = load_sq(i * 4 + 0);
+              const auto s1 = load_sq(i * 4 + 1);
+              const auto s2 = load_sq(i * 4 + 2);
+              const auto s3 = load_sq(i * 4 + 3);
+              a0 = __riscv_vfadd_vv_f32m2(a0, s0, 8);
+              a1 = __riscv_vfadd_vv_f32m2(a1, s1, 8);
+              a2 = __riscv_vfadd_vv_f32m2(a2, s2, 8);
+              a3 = __riscv_vfadd_vv_f32m2(a3, s3, 8);
+            }
+            a0 = __riscv_vfadd_vv_f32m2(a0, a1, 8);
+            a0 = __riscv_vfadd_vv_f32m2(a0, a2, 8);
+            a0 = __riscv_vfadd_vv_f32m2(a0, a3, 8);
+            alignas(32) float parts[8];
+            __riscv_vse32_v_f32m2(parts, a0, 8);
+            float sum = 0.0f;
+            for (int l = 0; l < 8; ++l) sum += parts[l];
+            const float scale = 1.0f / std::sqrt(sum / 128.0f + eps);
+
+            const auto* g = gates + (row / heads) * token_stride +
+                            (row % heads) * head_stride;
+            auto* result = dst + row * width;
+            for (int64_t col = 0; col < width;) {
+              const auto vl = __riscv_vsetvl_e16m2(width - col);
+              const auto bits = __riscv_vle16_v_u16m2(g + col, vl);
+              const auto index =
+                  __riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(bits, vl), 2, vl);
+              const auto activated = __riscv_vluxei32_v_f32m4(lut, index, vl);
+              const auto xv = __riscv_vfwcvtbf16_f_f_v_f32m4(
+                  __riscv_vle16_v_bf16m2(values + col, vl), vl);
+              const auto wv = __riscv_vfwcvtbf16_f_f_v_f32m4(
+                  __riscv_vle16_v_bf16m2(weights + col, vl), vl);
+              const auto normalized = __riscv_vfmul_vf_f32m4(xv, scale, vl);
+              const auto weighted = __riscv_vfmul_vv_f32m4(normalized, wv, vl);
+              const auto value = __riscv_vfmul_vv_f32m4(weighted, activated, vl);
+              __riscv_vse16_v_bf16m2(
+                  result + col, __riscv_vfncvtbf16_f_f_w_bf16m2(value, vl), vl);
+              col += vl;
+            }
+          }
+        });
+    return;
+  }
+
+  auto squares = at::empty(input.sizes(), input.options().dtype(at::kFloat));
+  auto* sq = squares.mutable_data_ptr<float>();
+  at::parallel_for(0, input.numel(), 8192, [&](int64_t begin, int64_t end) {
+    for (int64_t col = begin; col < end;) {
+      const auto vl = __riscv_vsetvl_e16m2(end - col);
+      const auto values = __riscv_vfwcvtbf16_f_f_v_f32m4(
+          __riscv_vle16_v_bf16m2(x + col, vl), vl);
+      __riscv_vse32_v_f32m4(sq + col,
+                            __riscv_vfmul_vv_f32m4(values, values, vl), vl);
+      col += vl;
+    }
+  });
+  const auto inv_rms = at::rsqrt(at::mean(squares, {-1}, false) + epsilon);
   const auto* scales = inv_rms.const_data_ptr<float>();
-  const auto* weights =
-      reinterpret_cast<const __bf16*>(weight.const_data_ptr<at::BFloat16>());
-  const auto* gates =
-      reinterpret_cast<const uint16_t*>(z.const_data_ptr<at::BFloat16>());
-  auto* dst = reinterpret_cast<__bf16*>(out.mutable_data_ptr<at::BFloat16>());
-  const int64_t heads = input.size(1);
-  const int64_t width = input.size(2);
-  const int64_t token_stride = z.stride(0);
-  const int64_t head_stride = z.stride(1);
   at::parallel_for(
       0, input.size(0) * heads, 8, [&](int64_t begin, int64_t end) {
         for (int64_t row = begin; row < end; ++row) {
@@ -469,6 +562,10 @@ void rms_norm_gated_strided(at::Tensor& out, const at::Tensor& input,
         }
       });
 }
+
+}  // namespace
+
+namespace vllm::riscv {
 
 void residual_rms_norm_bf16_row(const __bf16* input, const __bf16* residual,
                                const float* weight, __bf16* output,
@@ -509,6 +606,10 @@ void residual_rms_norm_bf16_row(const __bf16* input, const __bf16* residual,
   }
 }
 
+}  // namespace vllm::riscv
+
+namespace {
+
 bool supports_riscv_add_rms_norm_mixed_bf16(
     const at::Tensor& input, const at::Tensor& residual,
     const at::Tensor& weight) {
@@ -526,7 +627,7 @@ std::tuple<at::Tensor, at::Tensor> run_riscv_add_rms_norm_mixed_bf16(
     const at::Tensor& weight, double epsilon) {
   auto norm_out = at::empty_like(input);
   auto residual_out = at::empty_like(residual);
-  residual_rms_norm_bf16_row(
+  vllm::riscv::residual_rms_norm_bf16_row(
       reinterpret_cast<const __bf16*>(input.const_data_ptr()),
       reinterpret_cast<const __bf16*>(residual.const_data_ptr()),
       weight.const_data_ptr<float>(),
@@ -558,6 +659,11 @@ try_riscv_add_rms_norm_mixed_bf16(const at::Tensor& input,
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(_C, rvv_gated_norm_ops) {
+  rvv_gated_norm_ops.def(
+      "rms_norm_mixed_strided_out(Tensor(a!) out, Tensor input, Tensor weight, "
+      "float epsilon) -> ()");
+  rvv_gated_norm_ops.impl("rms_norm_mixed_strided_out", c10::DispatchKey::CPU,
+                          &rms_norm_mixed_strided_out);
   rvv_gated_norm_ops.def(
       "fused_add_rms_norm_mixed_out(Tensor input, Tensor residual, "
       "Tensor weight, float epsilon) -> (Tensor, Tensor)");

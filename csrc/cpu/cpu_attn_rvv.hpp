@@ -342,60 +342,64 @@ class AttentionImpl<ISA::RVV, scalar_t, head_dim, kv_cache_scalar_t> {
       const int64_t num_blocks_stride, const int64_t cache_head_num_stride,
       const int64_t block_size, const int64_t block_size_stride,
       const float /*k_inv*/ = 0.0f, const float /*v_inv*/ = 0.0f) {
+    const auto copy_token_head = [&](int64_t token_idx, int64_t head_idx) {
+      const int64_t pos = slot_mapping[token_idx];
+      if (pos < 0) {
+        return;
+      }
+      const int64_t block_idx = pos / block_size;
+      const int64_t block_offset = pos % block_size;
+      {
+        const scalar_t* key_start_ptr =
+            key + token_idx * key_token_num_stride +
+            head_idx * key_head_num_stride;
+        scalar_t* key_cache_start_ptr =
+            key_cache + block_idx * num_blocks_stride +
+            head_idx * cache_head_num_stride + block_offset;
+        const ptrdiff_t byte_stride = block_size * sizeof(scalar_t);
+        int64_t i = 0;
+        for (; i < head_dim;) {
+          size_t vl;
+          if constexpr (std::is_same_v<scalar_t, float>) {
+            vl = __riscv_vsetvl_e32m2(head_dim - i);
+            vfloat32m2_t v = __riscv_vle32_v_f32m2(
+                reinterpret_cast<const float*>(key_start_ptr + i), vl);
+            __riscv_vsse32_v_f32m2(
+                reinterpret_cast<float*>(key_cache_start_ptr + i * block_size),
+                byte_stride, v, vl);
+          } else {
+            vl = __riscv_vsetvl_e16m1(head_dim - i);
+            vuint16m1_t v = __riscv_vle16_v_u16m1(
+                reinterpret_cast<const uint16_t*>(key_start_ptr + i), vl);
+            __riscv_vsse16_v_u16m1(
+                reinterpret_cast<uint16_t*>(key_cache_start_ptr +
+                                            i * block_size),
+                byte_stride, v, vl);
+          }
+          i += vl;
+        }
+      }
+      {
+        const scalar_t* value_start_ptr =
+            value + token_idx * value_token_num_stride +
+            head_idx * value_head_num_stride;
+        scalar_t* value_cache_start_ptr =
+            value_cache + block_idx * num_blocks_stride +
+            head_idx * cache_head_num_stride + block_offset * head_dim;
+        std::memcpy(value_cache_start_ptr, value_start_ptr,
+                    sizeof(scalar_t) * head_dim);
+      }
+    };
+    if (token_num == 1) {
+      for (int64_t head_idx = 0; head_idx < head_num; ++head_idx) {
+        copy_token_head(0, head_idx);
+      }
+      return;
+    }
   #pragma omp parallel for collapse(2)
     for (int64_t token_idx = 0; token_idx < token_num; ++token_idx) {
       for (int64_t head_idx = 0; head_idx < head_num; ++head_idx) {
-        const int64_t pos = slot_mapping[token_idx];
-        if (pos < 0) {
-          continue;
-        }
-
-        const int64_t block_idx = pos / block_size;
-        const int64_t block_offset = pos % block_size;
-        {
-          const scalar_t* key_start_ptr = key +
-                                          token_idx * key_token_num_stride +
-                                          head_idx * key_head_num_stride;
-          scalar_t* key_cache_start_ptr =
-              key_cache + block_idx * num_blocks_stride +
-              head_idx * cache_head_num_stride + block_offset;
-
-          {
-            const ptrdiff_t byte_stride = block_size * sizeof(scalar_t);
-            int64_t i = 0;
-            for (; i < head_dim;) {
-              size_t vl;
-              if constexpr (std::is_same_v<scalar_t, float>) {
-                vl = __riscv_vsetvl_e32m2(head_dim - i);
-                vfloat32m2_t v = __riscv_vle32_v_f32m2(
-                    reinterpret_cast<const float*>(key_start_ptr + i), vl);
-                __riscv_vsse32_v_f32m2(
-                    reinterpret_cast<float*>(key_cache_start_ptr +
-                                             i * block_size),
-                    byte_stride, v, vl);
-              } else {
-                vl = __riscv_vsetvl_e16m1(head_dim - i);
-                vuint16m1_t v = __riscv_vle16_v_u16m1(
-                    reinterpret_cast<const uint16_t*>(key_start_ptr + i), vl);
-                __riscv_vsse16_v_u16m1(
-                    reinterpret_cast<uint16_t*>(key_cache_start_ptr +
-                                                i * block_size),
-                    byte_stride, v, vl);
-              }
-              i += vl;
-            }
-          }
-        }
-        {
-          const scalar_t* value_start_ptr = value +
-                                            token_idx * value_token_num_stride +
-                                            head_idx * value_head_num_stride;
-          scalar_t* value_cache_start_ptr =
-              value_cache + block_idx * num_blocks_stride +
-              head_idx * cache_head_num_stride + block_offset * head_dim;
-          std::memcpy(value_cache_start_ptr, value_start_ptr,
-                      sizeof(scalar_t) * head_dim);
-        }
+        copy_token_head(token_idx, head_idx);
       }
     }
   }

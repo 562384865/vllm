@@ -17,6 +17,7 @@
 #include "cpu/riscv/causal_conv1d.h"
 #include "cpu/riscv/gdn_decode.h"
 #include "cpu/riscv/gdn_input_projection.h"
+#include "cpu/riscv/gdn_lossless.h"
 #include "cpu/riscv/packed_bf16.h"
 #include "cpu/rms_norm_gated.hpp"
 #endif
@@ -24,6 +25,11 @@
 #if defined(__linux__) && defined(__riscv_v)
 #include <cstdint>
 #include <unistd.h>
+#endif
+
+#if defined(__riscv_v)
+void pacc_transpose_e16_zve32x(size_t m, size_t n, const uint16_t* a,
+                               size_t rsa, uint16_t* at, size_t rsat);
 #endif
 
 namespace {
@@ -36,6 +42,43 @@ inline float bf16_to_f32_scalar(uint16_t bits) {
   float value;
   std::memcpy(&value, &raw, sizeof(value));
   return value;
+}
+
+// 2^r polynomial with split log2(e) range reduction. Matches std::exp on
+// float inputs to within 1 ULP.
+inline vfloat32m4_t exp_f32m4(vfloat32m4_t reg, size_t vl) {
+  constexpr float kLog2eHi = 1.44269502162933349609375f;
+  constexpr float kLog2eLo = 1.9259629911266175e-8f;
+  auto x = __riscv_vfmin_vf_f32m4(
+      __riscv_vfmax_vf_f32m4(reg, -87.3365447505f, vl), 88.7228391117f, vl);
+  auto xs = __riscv_vfmul_vf_f32m4(x, kLog2eHi, vl);
+  auto ni = __riscv_vfcvt_x_f_v_i32m4(xs, vl);
+  auto nf = __riscv_vfcvt_f_x_v_f32m4(ni, vl);
+  auto hi = __riscv_vfmv_v_f_f32m4(kLog2eHi, vl);
+  auto neg_nf = __riscv_vfmul_vf_f32m4(nf, -1.0f, vl);
+  auto r = __riscv_vfmacc_vv_f32m4(neg_nf, x, hi, vl);
+  r = __riscv_vfmacc_vf_f32m4(r, kLog2eLo, x, vl);
+  auto p = __riscv_vfmv_v_f_f32m4(1.3215486790144307e-6f, vl);
+  p = __riscv_vfmacc_vv_f32m4(
+      __riscv_vfmv_v_f_f32m4(1.525273380405984e-5f, vl), p, r, vl);
+  p = __riscv_vfmacc_vv_f32m4(
+      __riscv_vfmv_v_f_f32m4(1.5403530393381608e-4f, vl), p, r, vl);
+  p = __riscv_vfmacc_vv_f32m4(
+      __riscv_vfmv_v_f_f32m4(1.3333558146428443e-3f, vl), p, r, vl);
+  p = __riscv_vfmacc_vv_f32m4(
+      __riscv_vfmv_v_f_f32m4(9.618129107628477e-3f, vl), p, r, vl);
+  p = __riscv_vfmacc_vv_f32m4(
+      __riscv_vfmv_v_f_f32m4(5.550410866482158e-2f, vl), p, r, vl);
+  p = __riscv_vfmacc_vv_f32m4(
+      __riscv_vfmv_v_f_f32m4(2.402265069591007e-1f, vl), p, r, vl);
+  p = __riscv_vfmacc_vv_f32m4(
+      __riscv_vfmv_v_f_f32m4(6.931471805599453e-1f, vl), p, r, vl);
+  p = __riscv_vfmacc_vv_f32m4(__riscv_vfmv_v_f_f32m4(1.0f, vl), p, r, vl);
+  auto be = __riscv_vadd_vx_i32m4(ni, 127, vl);
+  be = __riscv_vmax_vx_i32m4(be, 0, vl);
+  auto bits = __riscv_vsll_vx_i32m4(be, 23, vl);
+  auto scale = __riscv_vreinterpret_v_i32m4_f32m4(bits);
+  return __riscv_vfmul_vv_f32m4(p, scale, vl);
 }
 
 inline void store_bf16_strided(uint16_t* out, ptrdiff_t stride_bytes,
@@ -231,6 +274,53 @@ struct l2norm_kernel {
   }
 };
 
+#if defined(__riscv_v)
+template <int D, bool has_scale>
+struct l2norm_kernel<at::BFloat16, D, has_scale> {
+  static inline void apply(at::BFloat16* __restrict__ out,
+                           const at::BFloat16* __restrict__ input, float eps) {
+    static_assert(D % 16 == 0);
+    const float scale = 1.f / std::sqrt(static_cast<float>(D));
+    const auto* src = reinterpret_cast<const uint16_t*>(input);
+    auto* dst = reinterpret_cast<uint16_t*>(out);
+
+    const size_t vl16 = 16;
+    vfloat32m4_t sum = __riscv_vfmv_v_f_f32m4(0.f, vl16);
+    for (int d = 0; d < D; d += 16) {
+      auto bits = __riscv_vle16_v_u16m2(src + d, vl16);
+      auto wide = __riscv_vsll_vx_u32m4(
+          __riscv_vzext_vf2_u32m4(bits, vl16), 16, vl16);
+      auto x = __riscv_vreinterpret_v_u32m4_f32m4(wide);
+      sum = __riscv_vfmacc_vv_f32m4(sum, x, x, vl16);
+    }
+    alignas(64) float lanes[16];
+    __riscv_vse32_v_f32m4(lanes, sum, vl16);
+    const float t0 = lanes[0] + lanes[8];
+    const float t1 = lanes[1] + lanes[9];
+    const float t2 = lanes[2] + lanes[10];
+    const float t3 = lanes[3] + lanes[11];
+    const float t4 = lanes[4] + lanes[12];
+    const float t5 = lanes[5] + lanes[13];
+    const float t6 = lanes[6] + lanes[14];
+    const float t7 = lanes[7] + lanes[15];
+    const float sqsum =
+        (((((((t0 + t1) + t2) + t3) + t4) + t5) + t6) + t7);
+    const float rscale = 1.f / std::sqrt(sqsum + eps);
+
+    for (int d = 0; d < D;) {
+      const size_t vl = __riscv_vsetvl_e32m8(D - d);
+      auto x = vllm::riscv::gdn::load_bf16(src + d, vl);
+      x = __riscv_vfmul_vf_f32m8(x, rscale, vl);
+      if constexpr (has_scale) {
+        x = __riscv_vfmul_vf_f32m8(x, scale, vl);
+      }
+      vllm::riscv::gdn::store_bf16(dst + d, x, vl);
+      d += static_cast<int>(vl);
+    }
+  }
+};
+#endif
+
 #if defined(CPU_CAPABILITY_AVX512)
 template <int D, bool has_scale>
 struct l2norm_kernel<at::BFloat16, D, has_scale> {
@@ -317,6 +407,30 @@ struct cumsum_kernel {
   }
 };
 
+#if defined(__riscv_v)
+template <int CHUNK_SIZE, int BLOCK_H>
+struct cumsum_kernel<float, CHUNK_SIZE, BLOCK_H> {
+  static inline void apply(float* __restrict__ out,
+                           const float* __restrict__ input, int mb_size,
+                           int hb_size, int ld_src, int ld_dst) {
+    static_assert(BLOCK_H == 16);
+    TORCH_CHECK(hb_size > 0 && hb_size <= BLOCK_H);
+    const size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(hb_size));
+    auto running = __riscv_vfmv_v_f_f32m4(0.f, vl);
+    const ptrdiff_t stride_bytes =
+        static_cast<ptrdiff_t>(ld_dst) * static_cast<ptrdiff_t>(sizeof(float));
+    for (int i = 0; i < CHUNK_SIZE; ++i) {
+      if (i < mb_size) {
+        auto v =
+            __riscv_vle32_v_f32m4(input + static_cast<size_t>(i) * ld_src, vl);
+        running = __riscv_vfadd_vv_f32m4(running, v, vl);
+      }
+      __riscv_vsse32_v_f32m4(out + i, stride_bytes, running, vl);
+    }
+  }
+};
+#endif
+
 #if defined(CPU_CAPABILITY_AVX512)
 template <int CHUNK_SIZE, int BLOCK_H>
 struct cumsum_kernel<float, CHUNK_SIZE, BLOCK_H> {
@@ -383,6 +497,34 @@ struct decay_mask_kernel {
     }
   }
 };
+
+#if defined(__riscv_v)
+template <int CHUNK_SIZE>
+struct decay_mask_kernel<float, CHUNK_SIZE> {
+  static inline void apply(float* __restrict__ out,
+                           const float* __restrict__ input, int size) {
+    for (int row = 0; row < size; ++row) {
+      float* dst = out + row * CHUNK_SIZE;
+      for (int col = 0; col < CHUNK_SIZE;) {
+        const size_t vl =
+            __riscv_vsetvl_e32m4(static_cast<size_t>(CHUNK_SIZE - col));
+        const auto ids = __riscv_vadd_vx_u32m4(
+            __riscv_vid_v_u32m4(vl), static_cast<uint32_t>(col), vl);
+        const auto mask = __riscv_vmsleu_vx_u32m4_b8(
+            ids, static_cast<uint32_t>(row), vl);
+        const auto gcol = __riscv_vle32_v_f32m4(input + col, vl);
+        const auto grow = __riscv_vfmv_v_f_f32m4(input[row], vl);
+        const auto diff = __riscv_vfsub_vv_f32m4(grow, gcol, vl);
+        const auto e = gdn_rvv::exp_f32m4(diff, vl);
+        const auto zero = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+        const auto outv = __riscv_vmerge_vvm_f32m4(zero, e, mask, vl);
+        __riscv_vse32_v_f32m4(dst + col, outv, vl);
+        col += static_cast<int>(vl);
+      }
+    }
+  }
+};
+#endif
 
 #if defined(CPU_CAPABILITY_AVX512)
 template <int CHUNK_SIZE>
@@ -1092,7 +1234,8 @@ struct update_key_kernel {
       const scalar_t* __restrict__ k,
       const float* __restrict__ g,
       int size,
-      int k_strideT) {
+      int k_strideT,
+      scalar_t* /*scratch*/) {
     // k_updated is transposed: [D, CHUNK_SIZE], k_updated[d, t] = k[t, d] * exp(g_last - g[t]).
     // k's D dim is contiguous (vectorize load/compute); k_updated's D dim is
     // strided (CHUNK_SIZE apart), so the store is unpacked per lane.
@@ -1147,7 +1290,8 @@ struct update_key_kernel<at::BFloat16, CHUNK_SIZE, D> {
       const at::BFloat16* __restrict__ k,
       const float* __restrict__ g,
       int size,
-      int k_strideT) {
+      int k_strideT,
+      at::BFloat16* /*scratch*/) {
     static_assert(D % 32 == 0);
     const int MB = div_up(size, 16);
     const int KB = D / 16;
@@ -1199,30 +1343,34 @@ struct update_key_kernel<at::BFloat16, CHUNK_SIZE, D> {
       const at::BFloat16* __restrict__ k,
       const float* __restrict__ g,
       int size,
-      int k_strideT) {
+      int k_strideT,
+      at::BFloat16* scratch) {
+    static_assert(D % 32 == 0);
     auto* dst = reinterpret_cast<uint16_t*>(k_updated);
+    auto* tmp = reinterpret_cast<uint16_t*>(scratch);
     const auto* src_base = reinterpret_cast<const uint16_t*>(k);
-    const ptrdiff_t stride =
-        static_cast<ptrdiff_t>(CHUNK_SIZE) * sizeof(uint16_t);
     const float g_last = g[size - 1];
     for (int t = 0; t < size; ++t) {
       const float scale = std::exp(g_last - g[t]);
       const uint16_t* src = src_base + static_cast<size_t>(t) * k_strideT;
+      uint16_t* row = tmp + static_cast<size_t>(t) * D;
       for (int d = 0; d < D; d += 32) {
         const size_t vl = __riscv_vsetvl_e32m8(
             static_cast<size_t>(std::min(32, D - d)));
         auto x = vllm::riscv::gdn::load_bf16(src + d, vl);
         x = __riscv_vfmul_vf_f32m8(x, scale, vl);
-        gdn_rvv::store_bf16_strided(dst + d * CHUNK_SIZE + t, stride, x, vl);
+        vllm::riscv::gdn::store_bf16(row + d, x, vl);
       }
     }
-    for (int t = size; t < CHUNK_SIZE; ++t) {
-      for (int d = 0; d < D; d += 32) {
-        const size_t vl = __riscv_vsetvl_e32m8(
-            static_cast<size_t>(std::min(32, D - d)));
-        gdn_rvv::store_bf16_zero_strided(dst + d * CHUNK_SIZE + t, stride, vl);
-      }
+    if (size < CHUNK_SIZE) {
+      std::memset(tmp + static_cast<size_t>(size) * D, 0,
+                  static_cast<size_t>(CHUNK_SIZE - size) * D *
+                      sizeof(uint16_t));
     }
+    pacc_transpose_e16_zve32x(static_cast<size_t>(CHUNK_SIZE),
+                              static_cast<size_t>(D), tmp,
+                              static_cast<size_t>(D), dst,
+                              static_cast<size_t>(CHUNK_SIZE));
   }
 };
 #endif
@@ -1437,20 +1585,32 @@ void chunk_gated_delta_rule_fwd_intra_kernel_impl(
             /*     B */ k_packed,
             /*     C */ attn);
       } else {
-        blas_gemm(
-            at::native::TransposeType::Transpose,
-            at::native::TransposeType::NoTranspose,
-            mb_size,
-            mb_size,
-            D,
-            1.0f,
-            k_ptr,
-            k_strideT,
-            k_ptr,
-            k_strideT,
-            0.0f,
-            attn,
-            CHUNK_SIZE);
+#if defined(VLLM_RISCV_SBGEMM)
+        if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+          vllm_riscv_gemm::riscv_sbgemm_tn_causal_lower(
+              static_cast<int>(mb_size), static_cast<int>(mb_size),
+              static_cast<int>(D), reinterpret_cast<const uint16_t*>(k_ptr),
+              static_cast<int>(k_strideT),
+              reinterpret_cast<const uint16_t*>(k_ptr),
+              static_cast<int>(k_strideT), attn, static_cast<int>(CHUNK_SIZE));
+        } else
+#endif
+        {
+          blas_gemm(
+              at::native::TransposeType::Transpose,
+              at::native::TransposeType::NoTranspose,
+              mb_size,
+              mb_size,
+              D,
+              1.0f,
+              k_ptr,
+              k_strideT,
+              k_ptr,
+              k_strideT,
+              0.0f,
+              attn,
+              CHUNK_SIZE);
+        }
       }
 
       for (int64_t hv = h * HG; hv < h * HG + HG; ++hv) {
@@ -1497,20 +1657,33 @@ void chunk_gated_delta_rule_fwd_intra_kernel_impl(
               /*     B */ k_beta_packed,
               /*     C */ k_updated);
         } else {
-          blas_gemm(
-              at::native::TransposeType::NoTranspose,
-              at::native::TransposeType::NoTranspose,
-              D,
-              mb_size,
-              padded_mb_size,
-              1.0f,
-              k_beta,
-              D,
-              attn2,
-              CHUNK_SIZE,
-              0.0f,
-              k_updated,
-              D);
+#if defined(VLLM_RISCV_SBGEMM)
+          if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+            vllm_riscv_gemm::riscv_sbgemm_nn_tri_b_lower(
+                static_cast<int>(mb_size), static_cast<int>(padded_mb_size),
+                reinterpret_cast<const uint16_t*>(k_beta),
+                static_cast<int>(D),
+                reinterpret_cast<const uint16_t*>(attn2),
+                static_cast<int>(CHUNK_SIZE), 0.0f, k_updated,
+                static_cast<int>(D));
+          } else
+#endif
+          {
+            blas_gemm(
+                at::native::TransposeType::NoTranspose,
+                at::native::TransposeType::NoTranspose,
+                D,
+                mb_size,
+                padded_mb_size,
+                1.0f,
+                k_beta,
+                D,
+                attn2,
+                CHUNK_SIZE,
+                0.0f,
+                k_updated,
+                D);
+          }
         }
 
         // 5.d k_updated -> w
@@ -1544,20 +1717,33 @@ void chunk_gated_delta_rule_fwd_intra_kernel_impl(
               /*     B */ v_beta_packed,
               /*     C */ v_updated);
         } else {
-          blas_gemm(
-              at::native::TransposeType::NoTranspose,
-              at::native::TransposeType::NoTranspose,
-              D,
-              mb_size,
-              padded_mb_size,
-              1.0f,
-              v_beta,
-              D,
-              attn2,
-              CHUNK_SIZE,
-              0.0f,
-              v_updated,
-              D);
+#if defined(VLLM_RISCV_SBGEMM)
+          if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+            vllm_riscv_gemm::riscv_sbgemm_nn_tri_b_lower(
+                static_cast<int>(mb_size), static_cast<int>(padded_mb_size),
+                reinterpret_cast<const uint16_t*>(v_beta),
+                static_cast<int>(D),
+                reinterpret_cast<const uint16_t*>(attn2),
+                static_cast<int>(CHUNK_SIZE), 0.0f, v_updated,
+                static_cast<int>(D));
+          } else
+#endif
+          {
+            blas_gemm(
+                at::native::TransposeType::NoTranspose,
+                at::native::TransposeType::NoTranspose,
+                D,
+                mb_size,
+                padded_mb_size,
+                1.0f,
+                v_beta,
+                D,
+                attn2,
+                CHUNK_SIZE,
+                0.0f,
+                v_updated,
+                D);
+          }
         }
 
         // 5.h v_updated -> u
@@ -1678,20 +1864,32 @@ void chunk_gated_delta_rule_fwd_inter_kernel_impl(
               /*     B */ k_packed,
               /*     C */ attn);
         } else {
-          blas_gemm(
-              at::native::TransposeType::Transpose,
-              at::native::TransposeType::NoTranspose,
-              mb_size,
-              mb_size,
-              D,
-              1.0f,
-              k_ptr,
-              k_strideT,
-              q_ptr,
-              q_strideT,
-              0.0f,
-              attn,
-              CHUNK_SIZE);
+#if defined(VLLM_RISCV_SBGEMM)
+          if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+            vllm_riscv_gemm::riscv_sbgemm_tn_causal_lower(
+                static_cast<int>(mb_size), static_cast<int>(mb_size),
+                static_cast<int>(D), reinterpret_cast<const uint16_t*>(k_ptr),
+                static_cast<int>(k_strideT),
+                reinterpret_cast<const uint16_t*>(q_ptr),
+                static_cast<int>(q_strideT), attn, static_cast<int>(CHUNK_SIZE));
+          } else
+#endif
+          {
+            blas_gemm(
+                at::native::TransposeType::Transpose,
+                at::native::TransposeType::NoTranspose,
+                mb_size,
+                mb_size,
+                D,
+                1.0f,
+                k_ptr,
+                k_strideT,
+                q_ptr,
+                q_strideT,
+                0.0f,
+                attn,
+                CHUNK_SIZE);
+          }
         }
 
         // step 1.b: attn = attn * decay_mask.masked_fill_(mask, 0)
@@ -1750,9 +1948,25 @@ void chunk_gated_delta_rule_fwd_inter_kernel_impl(
           // same order: snapshot s_ptr into s_packed BEFORE scaling s_ptr,
           // not after, since the GEMM below needs the pre-scale state.
           float g_last_scale = std::exp(g_last);
-          for (int64_t d0 = 0; d0 < D * D; ++d0) {
-            s_packed[d0] = static_cast<scalar_t>(s_ptr[d0]);
-            s_ptr[d0] *= g_last_scale;
+#if defined(__riscv_v)
+          if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+            auto* dst = reinterpret_cast<uint16_t*>(s_packed);
+            int64_t d0 = 0;
+            while (d0 < D * D) {
+              const size_t vl = __riscv_vsetvl_e32m8(D * D - d0);
+              auto x = __riscv_vle32_v_f32m8(s_ptr + d0, vl);
+              vllm::riscv::gdn::store_bf16(dst + d0, x, vl);
+              x = __riscv_vfmul_vf_f32m8(x, g_last_scale, vl);
+              __riscv_vse32_v_f32m8(s_ptr + d0, x, vl);
+              d0 += static_cast<int64_t>(vl);
+            }
+          } else
+#endif
+          {
+            for (int64_t d0 = 0; d0 < D * D; ++d0) {
+              s_packed[d0] = static_cast<scalar_t>(s_ptr[d0]);
+              s_ptr[d0] *= g_last_scale;
+            }
           }
           blas_gemm(
               at::native::TransposeType::NoTranspose,
@@ -1830,20 +2044,33 @@ void chunk_gated_delta_rule_fwd_inter_kernel_impl(
               /*     B */ v_packed,
               /*     C */ attn_inter);
         } else {
-          blas_gemm(
-              at::native::TransposeType::NoTranspose,
-              at::native::TransposeType::NoTranspose,
-              D,
-              mb_size,
-              padded_mb_size,
-              1.0f,
-              v_prime2,
-              D,
-              attn2,
-              CHUNK_SIZE,
-              1.0f,
-              attn_inter,
-              D);
+#if defined(VLLM_RISCV_SBGEMM)
+          if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+            vllm_riscv_gemm::riscv_sbgemm_nn_tri_b_lower(
+                static_cast<int>(mb_size), static_cast<int>(padded_mb_size),
+                reinterpret_cast<const uint16_t*>(v_prime2),
+                static_cast<int>(D),
+                reinterpret_cast<const uint16_t*>(attn2),
+                static_cast<int>(CHUNK_SIZE), 1.0f, attn_inter,
+                static_cast<int>(D));
+          } else
+#endif
+          {
+            blas_gemm(
+                at::native::TransposeType::NoTranspose,
+                at::native::TransposeType::NoTranspose,
+                D,
+                mb_size,
+                padded_mb_size,
+                1.0f,
+                v_prime2,
+                D,
+                attn2,
+                CHUNK_SIZE,
+                1.0f,
+                attn_inter,
+                D);
+          }
         }
 
         // step 4.b: write attn_inter -> out
@@ -1865,7 +2092,9 @@ void chunk_gated_delta_rule_fwd_inter_kernel_impl(
         // step 5.1 state *= exp(g_last) fused with step 2.a
 
         // step 5.2 k' = k * exp(g_last - g).T; TODO: fuse this with 1.a
-        update_key_kernel<scalar_t, CHUNK_SIZE, D>::apply(k_updated, k_ptr, g_ptr, mb_size, k_strideT);
+        update_key_kernel<scalar_t, CHUNK_SIZE, D>::apply(
+            k_updated, k_ptr, g_ptr, mb_size, k_strideT,
+            reinterpret_cast<scalar_t*>(tmp3));
 
         // step 5.3 state += k' @ v2'
         if constexpr (brgemm_supported()) {
@@ -2046,6 +2275,9 @@ struct RvvGdnInputProjection {
   const at::Tensor& hidden;
   const at::Tensor& qkvz_weight;
   const at::Tensor& ba_weight;
+#if defined(__riscv_zvfbfwma)
+  const vllm::riscv::gdn::LosslessWeights* lossless = nullptr;
+#endif
 };
 
 bool try_rvv_gdn_single_decode(
@@ -2089,8 +2321,11 @@ bool try_rvv_gdn_single_decode(
         !dense(input_projection->hidden, {1, kInputHidden}, at::kBFloat16) ||
         !dense(input_projection->qkvz_weight,
                {kQkvz / kPackTile, kInputHidden, kPackTile}, at::kBFloat16) ||
-        !dense(input_projection->ba_weight, {1, kInputHidden, kPackTile},
-               at::kBFloat16)) {
+        !(dense(input_projection->ba_weight, {1, kInputHidden, kPackTile},
+                at::kBFloat16) ||
+          dense(input_projection->ba_weight,
+                {vllm::riscv::gdn::kInputWorkers / 4, vllm::riscv::gdn::kInputHidden, vllm::riscv::gdn::kInputWorkers / 4},
+                at::kBFloat16))) {
       return false;
     }
 #else
@@ -2121,11 +2356,17 @@ bool try_rvv_gdn_single_decode(
                        (activation != 0 && activation != 1)))) {
     return false;
   }
+  const bool conv_dim_last =
+      conv_state.dim() == 3 && conv_state.size(1) == 3 &&
+      conv_state.size(2) == kQkv && conv_state.stride(0) >= 3 * kQkv &&
+      conv_state.stride(1) == kQkv && conv_state.stride(2) == 1;
+  const bool conv_head_layout =
+      conv_state.dim() == 3 && conv_state.size(1) == kQkv &&
+      conv_state.size(2) == 3 && conv_state.stride(0) >= 3 * kQkv &&
+      ((conv_state.stride(1) == 3 && conv_state.stride(2) == 1) ||
+       (conv_state.stride(1) == 1 && conv_state.stride(2) == kQkv));
   if (!conv_state.is_cpu() || conv_state.scalar_type() != at::kBFloat16 ||
-      conv_state.dim() != 3 || conv_state.size(1) != kQkv || conv_state.size(2) != 3 ||
-      conv_state.stride(0) < 3 * kQkv ||
-      !((conv_state.stride(1) == 3 && conv_state.stride(2) == 1) ||
-        (conv_state.stride(1) == 1 && conv_state.stride(2) == kQkv)) ||
+      !(conv_dim_last || conv_head_layout) ||
       !ssm_state.is_cpu() || ssm_state.scalar_type() != at::kFloat ||
       ssm_state.dim() != 4 ||
       ssm_state.sizes().slice(1) != at::IntArrayRef({kValueHeads, kHeadDim, kHeadDim}) ||
@@ -2151,6 +2392,9 @@ bool try_rvv_gdn_single_decode(
   const auto* weights = bf16_bits(conv_weight);
   auto* conv = reinterpret_cast<uint16_t*>(conv_state.mutable_data_ptr<bf16>()) +
                slot * conv_state.stride(0);
+  const bool conv_sd = conv_state.size(1) == 3;
+  const int64_t sd = conv_sd ? conv_state.stride(2) : conv_state.stride(1);
+  const int64_t st = conv_sd ? conv_state.stride(1) : conv_state.stride(2);
   auto* state = ssm_state.mutable_data_ptr<float>() + slot * ssm_state.stride(0);
   const auto* a_data = input_projection ? ba + kValueHeads : a.const_data_ptr<bf16>();
   const auto* b_data = input_projection ? ba : b.const_data_ptr<bf16>();
@@ -2167,13 +2411,16 @@ bool try_rvv_gdn_single_decode(
   const auto* qkvz_weight = input_projection
       ? bf16_bits(input_projection->qkvz_weight) : nullptr;
   const auto* ba_weight = input_projection ? bf16_bits(input_projection->ba_weight) : nullptr;
+  const auto* lossless = input_projection ? input_projection->lossless : nullptr;
+  const bool narrow_ba = input_projection &&
+      input_projection->ba_weight.dim() == 3 &&
+      input_projection->ba_weight.size(0) == 8 &&
+      input_projection->ba_weight.size(2) == 8;
 #endif
   const auto* gates = input_projection ? qkvz + kQkv
                                         : (z ? z->const_data_ptr<bf16>() : nullptr);
   const auto* norm = norm_weight ? norm_weight->const_data_ptr<bf16>() : nullptr;
   const float eps = static_cast<float>(epsilon);
-  const int64_t sd = conv_state.stride(1);
-  const int64_t st = conv_state.stride(2);
   const auto* decode_table = std::fegetround() == FE_TONEAREST
       ? vllm::riscv::sigmoid_lut::table().data() : nullptr;
 
@@ -2197,7 +2444,8 @@ bool try_rvv_gdn_single_decode(
       if (hidden) {
         vllm::riscv::gdn::project_input_worker<true>(
             hidden, qkvz_weight, ba_weight, worker,
-            reinterpret_cast<uint16_t*>(qkvz), reinterpret_cast<uint16_t*>(ba));
+            reinterpret_cast<uint16_t*>(qkvz), reinterpret_cast<uint16_t*>(ba),
+            lossless ? &lossless->qkvz : nullptr, narrow_ba);
       }
 #endif
       if (worker < kKeyHeads) {
@@ -2236,10 +2484,15 @@ bool try_rvv_gdn_single_decode(
       // The recurrence loop's barrier publishes all normalized heads to GEMV.
 #pragma omp for schedule(static) nowait
       for (int64_t col = 0; col < kOutputDim; col += kPackTile) {
-        alignas(64) float scratch[kPackTile];
-        vllm::riscv::packed_outer_columns(
-            reinterpret_cast<const uint16_t*>(normed), projection, kValueDim,
-            col, kPackTile, {}, scratch, reinterpret_cast<uint16_t*>(output));
+        const auto* x_bits = reinterpret_cast<const uint16_t*>(normed);
+        auto* y_bits = reinterpret_cast<uint16_t*>(output);
+        if (lossless) {
+          lossless->output.project_tile(x_bits, col, y_bits);
+        } else {
+          alignas(64) float scratch[kPackTile];
+          vllm::riscv::packed_outer_columns(x_bits, projection, kValueDim,
+                                           col, kPackTile, {}, scratch, y_bits);
+        }
       }
     }
 #endif
@@ -2296,6 +2549,34 @@ bool rvv_gdn_single_decode_layer(
                                    &input);
 }
 
+std::optional<at::Tensor> try_rvv_gdn_decode_layer_impl(
+    const at::Tensor& hidden, const at::Tensor& qkvz_weight,
+    const at::Tensor& ba_weight, const at::Tensor& conv_weight,
+    const at::Tensor& conv_cache, at::Tensor& ssm_state, const at::Tensor& slots,
+    const at::Tensor& starts, const at::Tensor& A_log, const at::Tensor& dt_bias,
+    const at::Tensor& norm, double epsilon, int64_t activation,
+    const at::Tensor& projection_weight, bool conv_dim_first,
+    const vllm::riscv::gdn::LosslessWeights* lossless) {
+  if (conv_cache.dim() != 3 || hidden.sizes() != at::IntArrayRef({1, 2048})) {
+    return std::nullopt;
+  }
+  (void)conv_dim_first;
+  at::Tensor conv_state = conv_cache;
+  static thread_local at::Tensor out_cache;
+  if (!out_cache.defined() || out_cache.scalar_type() != hidden.scalar_type() ||
+      out_cache.sizes() != hidden.sizes() || out_cache.device() != hidden.device()) {
+    out_cache = at::empty_like(hidden);
+  }
+  auto& out = out_cache;
+  const RvvGdnInputProjection input{hidden, qkvz_weight, ba_weight, lossless};
+  if (!try_rvv_gdn_single_decode({}, {}, {}, conv_weight, conv_state, ssm_state,
+                                 slots, starts, A_log, dt_bias, out, std::nullopt,
+                                 norm, epsilon, activation, &projection_weight, &input)) {
+    return std::nullopt;
+  }
+  return out;
+}
+
 std::optional<at::Tensor> try_rvv_gdn_decode_layer(
     const at::Tensor& hidden, const at::Tensor& qkvz_weight,
     const at::Tensor& ba_weight, const at::Tensor& conv_weight,
@@ -2303,18 +2584,9 @@ std::optional<at::Tensor> try_rvv_gdn_decode_layer(
     const at::Tensor& starts, const at::Tensor& A_log, const at::Tensor& dt_bias,
     const at::Tensor& norm, double epsilon, int64_t activation,
     const at::Tensor& projection_weight, bool conv_dim_first) {
-  if (conv_cache.dim() != 3 || hidden.sizes() != at::IntArrayRef({1, 2048})) {
-    return std::nullopt;
-  }
-  auto conv_state = conv_dim_first ? conv_cache : conv_cache.transpose(-1, -2);
-  auto out = at::empty_like(hidden);
-  if (!rvv_gdn_single_decode_layer(hidden, qkvz_weight, ba_weight, conv_weight,
-                                  conv_state, ssm_state, slots, starts, A_log,
-                                  dt_bias, out, norm, epsilon, activation,
-                                  projection_weight)) {
-    return std::nullopt;
-  }
-  return out;
+  return try_rvv_gdn_decode_layer_impl(hidden, qkvz_weight, ba_weight, conv_weight,
+      conv_cache, ssm_state, slots, starts, A_log, dt_bias, norm, epsilon,
+      activation, projection_weight, conv_dim_first, nullptr);
 }
 #endif
 #endif
@@ -2690,6 +2962,21 @@ void fused_gdn_gating_kernel_impl(
 
 }  // anonymous namespace
 
+#if defined(__riscv_zvfbfwma)
+std::optional<at::Tensor> vllm::riscv::gdn::decode_layer_lossless(
+    const at::Tensor& hidden, const at::Tensor& qkvz_weight,
+    const at::Tensor& ba_weight, const at::Tensor& conv_weight,
+    const at::Tensor& conv_cache, at::Tensor& ssm_state, const at::Tensor& slots,
+    const at::Tensor& starts, const at::Tensor& A_log, const at::Tensor& dt_bias,
+    const at::Tensor& norm, double epsilon, int64_t activation,
+    const at::Tensor& projection_weight, bool conv_dim_first,
+    const LosslessWeights& lossless) {
+  return try_rvv_gdn_decode_layer_impl(hidden, qkvz_weight, ba_weight, conv_weight,
+      conv_cache, ssm_state, slots, starts, A_log, dt_bias, norm, epsilon,
+      activation, projection_weight, conv_dim_first, &lossless);
+}
+#endif
+
 template <int CHUNK_SIZE>
 std::tuple<at::Tensor, at::Tensor> prepare_chunk_indices(const at::Tensor& cu_seqlens) {
   struct ChunkPlan {
@@ -2838,8 +3125,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_intra(
   at::Tensor w = at::empty({B, T, Hv, D}, k.options());                                 // BFloat16
   at::Tensor u = at::empty({B, T, Hv, Dv}, k.options());                                // BFloat16
   at::Tensor decay_mask = at::empty({B, NT, Hv, CHUNK_SIZE, CHUNK_SIZE}, g.options());  // Float
-  prefault_gdn_buffer(w, T);
-  prefault_gdn_buffer(u, T);
   AT_DISPATCH_REDUCED_FLOATING_TYPES(k.scalar_type(), "chunk_gated_delta_rule_fwd_intra", [&] {
     DISPATCH_HEAD_DIM(D, LAUNCH_CHUNK_GATED_DELTA_RULE_FWD_INTRA_KERNEL);
   });
@@ -2891,7 +3176,6 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_inter(
   const int64_t num_seqs = initial_state_indices.size(0);
 
   at::Tensor o = at::empty({B, T, Hv, Dv}, q.options());
-  prefault_gdn_buffer(o, T);
   AT_DISPATCH_REDUCED_FLOATING_TYPES(q.scalar_type(), "chunk_gated_delta_rule_fwd_inter", [&] {
     DISPATCH_HEAD_DIM(D, LAUNCH_CHUNK_GATED_DELTA_RULE_FWD_INTER_KERNEL);
   });
@@ -3416,6 +3700,35 @@ fused_gdn_gating_cpu(const at::Tensor& A_log, const at::Tensor& a, const at::Ten
 }
 
 #if defined(__riscv_v)
+void zero_state_slots(at::Tensor& state, const at::Tensor& indices) {
+  TORCH_CHECK(state.is_cpu() && state.dim() >= 2,
+              "riscv_zero_state_slots expects CPU state");
+  TORCH_CHECK(indices.is_cpu() && indices.dim() == 1 &&
+                  indices.scalar_type() == at::kInt,
+              "riscv_zero_state_slots expects CPU int32 slot indices");
+  const int64_t slots = state.size(0);
+  const int64_t dims = state.dim();
+  TORCH_CHECK(state.stride(dims - 1) == 1,
+              "riscv_zero_state_slots expects contiguous inner dimensions");
+  int64_t inner = state.size(dims - 1);
+  for (int64_t i = dims - 2; i >= 1; --i) {
+    TORCH_CHECK(state.stride(i) == inner,
+                "riscv_zero_state_slots expects contiguous inner dimensions");
+    inner *= state.size(i);
+  }
+  const int64_t elem = state.element_size();
+  const int64_t bytes = inner * elem;
+  const int64_t slot_stride = state.stride(0) * elem;
+  auto* base = static_cast<char*>(state.mutable_data_ptr());
+  const auto* slot_ptr = indices.const_data_ptr<int32_t>();
+  for (int64_t i = 0; i < indices.numel(); ++i) {
+    const int64_t slot = slot_ptr[i];
+    TORCH_CHECK(slot >= 0 && slot < slots,
+                "riscv_zero_state_slots slot out of range");
+    std::memset(base + slot * slot_stride, 0, static_cast<size_t>(bytes));
+  }
+}
+
 TORCH_LIBRARY_FRAGMENT(_C, rvv_gdn_single_decode_ops) {
   rvv_gdn_single_decode_ops.def(
       "riscv_gdn_single_decode(Tensor qkv, Tensor a, Tensor b, Tensor conv_weight, "
@@ -3457,5 +3770,9 @@ TORCH_LIBRARY_FRAGMENT(_C, rvv_gdn_single_decode_ops) {
   rvv_gdn_single_decode_ops.impl("try_rvv_gdn_decode_layer", c10::DispatchKey::CPU,
                                  &try_rvv_gdn_decode_layer);
 #endif
+  rvv_gdn_single_decode_ops.def(
+      "riscv_zero_state_slots(Tensor(a!) state, Tensor indices) -> ()");
+  rvv_gdn_single_decode_ops.impl("riscv_zero_state_slots",
+                                 c10::DispatchKey::CPU, &zero_state_slots);
 }
 #endif

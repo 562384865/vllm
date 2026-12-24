@@ -1,8 +1,10 @@
 #include "cpu_attn_dispatch_generated.h"
 
 #if defined(__riscv_zvfbfwma)
+#include <vector>
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <torch/library.h>
+#include "cpu/riscv/attention_lossless.h"
 #endif
 
 // Runtime check for AMX-FP8, implemented in cpu_isa.cpp.
@@ -297,13 +299,14 @@ namespace {
 using OptionalTensor = std::optional<at::Tensor>;
 using OptionalQkv = std::tuple<OptionalTensor, OptionalTensor, OptionalTensor, OptionalTensor>;
 
-std::tuple<OptionalTensor, OptionalTensor> try_rvv_qwen_decode_paged_attention(
+std::tuple<OptionalTensor, OptionalTensor> decode_paged_attention_impl(
     const at::Tensor& hidden, const at::Tensor& packed, const at::Tensor& positions,
     const at::Tensor& rope_cache, const at::Tensor& q_weight, const at::Tensor& k_weight,
     double epsilon, at::IntArrayRef sections, bool interleaved,
     at::Tensor& kv_cache, const at::Tensor& slot, const at::Tensor& query_start,
     const at::Tensor& seq_lens, const at::Tensor& block_table,
-    const at::Tensor& scheduler_metadata, double scale, int64_t sliding_window) {
+    const at::Tensor& scheduler_metadata, double scale, int64_t sliding_window,
+    const vllm::riscv::LosslessBf16Gemv* qkv_lossless) {
   constexpr int64_t query_heads = 16;
   constexpr int64_t value_heads = 2;
   constexpr int64_t dim = 256;
@@ -314,29 +317,98 @@ std::tuple<OptionalTensor, OptionalTensor> try_rvv_qwen_decode_paged_attention(
       !slot.is_contiguous() || slot.numel() != 1) {
     return {};
   }
-  static const auto project = c10::Dispatcher::singleton()
-      .findSchemaOrThrow("_C::try_riscv_qwen_project_decode_qkv_bf16", "")
-      .typed<OptionalQkv(const at::Tensor&, const at::Tensor&, const at::Tensor&,
-                         const at::Tensor&, const at::Tensor&, const at::Tensor&,
-                         double, at::IntArrayRef, bool)>();
-  auto [q, k, v, gate] = project.call(hidden, packed, positions, rope_cache, q_weight,
-                                      k_weight, epsilon, sections, interleaved);
+  auto [q, k, v, gate] = vllm::riscv::attn::project_decode_qkv(
+      hidden, packed, positions, rope_cache, q_weight, k_weight, epsilon,
+      sections, interleaved, qkv_lossless);
   if (!q) return {};
   const int64_t block_size = kv_cache.size(2);
-  auto cache = kv_cache.view({kv_cache.size(0), value_heads, 2 * block_size, dim});
-  auto key_cache = cache.narrow(2, 0, block_size);
-  auto value_cache = cache.narrow(2, block_size, block_size);
-  cpu_attn_reshape_and_cache(k->view({1, value_heads, dim}), v->view({1, value_heads, dim}),
-                             key_cache, value_cache, slot, "rvv");
-  auto output = at::empty({1, query_heads, dim}, hidden.options());
-  cpu_attention_with_kv_cache(q->view({1, query_heads, dim}), key_cache, value_cache,
-                             output, query_start, seq_lens, scale, true, std::nullopt,
-                             sliding_window, block_table, 0.0, scheduler_metadata,
-                             std::nullopt, std::nullopt);
-  return {output.view({1, query_heads * dim}), gate};
+  static thread_local at::Tensor q3_cache;
+  static thread_local at::Tensor k3_cache;
+  static thread_local at::Tensor v3_cache;
+  if (!q3_cache.defined() || q3_cache.const_data_ptr() != q->const_data_ptr()) {
+    q3_cache = q->view({1, query_heads, dim});
+    k3_cache = k->view({1, value_heads, dim});
+    v3_cache = v->view({1, value_heads, dim});
+  }
+  struct KvViewCache {
+    const void* ptr = nullptr;
+    int64_t blocks = 0;
+    int64_t block_size = 0;
+    at::Tensor key;
+    at::Tensor value;
+  };
+  static thread_local std::vector<KvViewCache> kv_views;
+  const void* kv_ptr = kv_cache.const_data_ptr();
+  size_t kv_index = kv_views.size();
+  for (size_t i = 0; i < kv_views.size(); ++i) {
+    if (kv_views[i].ptr == kv_ptr && kv_views[i].blocks == kv_cache.size(0) &&
+        kv_views[i].block_size == block_size) {
+      kv_index = i;
+      break;
+    }
+  }
+  if (kv_index == kv_views.size()) {
+    auto cache = kv_cache.view(
+        {kv_cache.size(0), value_heads, 2 * block_size, dim});
+    KvViewCache entry;
+    entry.ptr = kv_ptr;
+    entry.blocks = kv_cache.size(0);
+    entry.block_size = block_size;
+    entry.key = cache.narrow(2, 0, block_size);
+    entry.value = cache.narrow(2, block_size, block_size);
+    kv_views.push_back(std::move(entry));
+    kv_index = kv_views.size() - 1;
+  }
+  auto& key_cache = kv_views[kv_index].key;
+  auto& value_cache = kv_views[kv_index].value;
+  cpu_attn_reshape_and_cache(k3_cache, v3_cache, key_cache, value_cache, slot, "rvv");
+  static thread_local at::Tensor output_flat;
+  static thread_local at::Tensor output3;
+  if (!output_flat.defined() ||
+      output_flat.scalar_type() != hidden.scalar_type() ||
+      output_flat.sizes() != at::IntArrayRef({1, query_heads * dim}) ||
+      output_flat.device() != hidden.device()) {
+    output_flat = at::empty({1, query_heads * dim}, hidden.options());
+    output3 = output_flat.view({1, query_heads, dim});
+  }
+  cpu_attention_with_kv_cache(q3_cache, key_cache, value_cache,
+                             output3, query_start, seq_lens, scale, true,
+                             std::nullopt, sliding_window, block_table, 0.0,
+                             scheduler_metadata, std::nullopt, std::nullopt);
+  return {output_flat, gate};
+}
+
+std::tuple<OptionalTensor, OptionalTensor> try_rvv_qwen_decode_paged_attention(
+    const at::Tensor& hidden, const at::Tensor& packed, const at::Tensor& positions,
+    const at::Tensor& rope_cache, const at::Tensor& q_weight, const at::Tensor& k_weight,
+    double epsilon, at::IntArrayRef sections, bool interleaved,
+    at::Tensor& kv_cache, const at::Tensor& slot, const at::Tensor& query_start,
+    const at::Tensor& seq_lens, const at::Tensor& block_table,
+    const at::Tensor& scheduler_metadata, double scale, int64_t sliding_window) {
+  return decode_paged_attention_impl(
+      hidden, packed, positions, rope_cache, q_weight, k_weight, epsilon,
+      sections, interleaved, kv_cache, slot, query_start, seq_lens,
+      block_table, scheduler_metadata, scale, sliding_window, nullptr);
 }
 
 }  // namespace
+
+#if defined(__riscv_zvfbfwma)
+std::tuple<vllm::riscv::attn::OptionalTensor, vllm::riscv::attn::OptionalTensor>
+vllm::riscv::attn::decode_paged_attention(
+    const at::Tensor& hidden, const at::Tensor& packed, const at::Tensor& positions,
+    const at::Tensor& rope_cache, const at::Tensor& q_weight, const at::Tensor& k_weight,
+    double epsilon, at::IntArrayRef sections, bool interleaved,
+    at::Tensor& kv_cache, const at::Tensor& slot, const at::Tensor& query_start,
+    const at::Tensor& seq_lens, const at::Tensor& block_table,
+    const at::Tensor& scheduler_metadata, double scale, int64_t sliding_window,
+    const LosslessBf16Gemv* qkv_lossless) {
+  return decode_paged_attention_impl(
+      hidden, packed, positions, rope_cache, q_weight, k_weight, epsilon,
+      sections, interleaved, kv_cache, slot, query_start, seq_lens,
+      block_table, scheduler_metadata, scale, sliding_window, qkv_lossless);
+}
+#endif
 
 TORCH_LIBRARY_FRAGMENT(_C, rvv_qwen_decode_paged_attention) {
   rvv_qwen_decode_paged_attention.def(
