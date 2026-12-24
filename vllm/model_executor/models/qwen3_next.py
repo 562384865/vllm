@@ -388,6 +388,113 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             topk_weights, topk_ids, out)
         return out
 
+    def _pacc_shared_state(self):
+        cached = getattr(self, "_pacc_shared_cache", False)
+        if cached is not False:
+            return cached
+        state = None
+        shared = self.shared_expert
+        router = getattr(self.experts, "router", None)
+        if (
+            shared is not None
+            and not getattr(self, "replicate_shared_expert", False)
+            and not getattr(self, "is_fused_shared_expert_enabled", False)
+            and self.tp_size == 1
+            and self.ep_size == 1
+            and not self.is_sequence_parallel
+            and type(router) is CPURouter
+            and router.top_k == 8
+            and router.renormalize
+            and router.scoring_func == "softmax"
+            and not router.use_grouped_topk
+            and router.custom_routing_function is None
+            and router.e_score_correction_bias is None
+            and router.eplb_state is None
+            and router.capture_fn is None
+            and router._routing_replay_out is None
+            and router.routed_scaling_factor == 1.0
+        ):
+            handle = None
+            routed = getattr(self.experts, "routed_experts", None)
+            if routed is not None:
+                handle = getattr(routed, "_pacc_moe_handle", None)
+            if handle is None:
+                for module in self.experts.modules():
+                    value = getattr(module, "_pacc_moe_handle", None)
+                    if value is not None:
+                        handle = value
+                        break
+            gu = getattr(shared.gate_up_proj, "_riscv_linear_weight", None)
+            down = getattr(shared.down_proj, "_riscv_linear_weight", None)
+            gate = getattr(
+                self.shared_expert_gate, "_riscv_linear_orig_weight", None
+            )
+            if (
+                handle is not None
+                and int(handle) >= 0
+                and gu is not None
+                and down is not None
+                and gate is not None
+                and getattr(shared.gate_up_proj, "_riscv_linear_in_cma", False)
+                and getattr(shared.down_proj, "_riscv_linear_in_cma", False)
+                and getattr(shared, "expert_gate", None) is self.shared_expert_gate
+                and gu.device.type == "cpu"
+                and down.device.type == "cpu"
+                and gate.device.type == "cpu"
+                and gu.dtype == down.dtype == gate.dtype == torch.bfloat16
+                and gu.is_contiguous()
+                and down.is_contiguous()
+                and gate.is_contiguous()
+                and gu.numel() == 2 * 512 * 2048
+                and down.numel() == 2048 * 512
+                and gate.numel() == 2048
+            ):
+                state = (int(handle), gu, down, gate)
+        self._pacc_shared_cache = state
+        return state
+
+    def _try_pacc_moe_shared(self, hidden_states: torch.Tensor):
+        import os
+
+        if os.getenv("VLLM_PACC_MOE_SHARED", "1") == "0":
+            return None
+        op = getattr(torch.ops._C, "pacc_moe_shared", None)
+        if (
+            not self._cpu_ffn
+            or not envs.VLLM_PACC_MOE
+            or op is None
+            or torch.compiler.is_compiling()
+            or not torch.is_inference_mode_enabled()
+            or torch.is_grad_enabled()
+            or hidden_states.dim() != 2
+            or hidden_states.shape[1] != 2048
+            or hidden_states.shape[0] < envs.VLLM_PACC_MOE_MIN_TOKENS
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+        ):
+            return None
+        plan = get_forward_plan()
+        if plan is None or not plan.allow_device or plan.decode_tokens != 0:
+            return None
+        state = self._pacc_shared_state()
+        if state is None:
+            return None
+        router = getattr(self.experts, "router", None)
+        if router is None or self.gate.bias is not None:
+            return None
+        if getattr(self.gate, "out_dtype", None) not in (None, torch.bfloat16):
+            return None
+        logits, _ = self.gate(hidden_states)
+        topk_weights, topk_ids = router.select_experts(
+            hidden_states=hidden_states,
+            router_logits=logits,
+            topk_indices_dtype=torch.int32,
+        )
+        handle, gu, down, gate = state
+        out = torch.empty_like(hidden_states)
+        op(hidden_states, handle, topk_weights, topk_ids, gu, down, gate, out)
+        return out
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -404,6 +511,9 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         ffn_out = self._try_ffn_single_token(hidden_states)
         if ffn_out is not None:
             return ffn_out.view(orig_shape)
+        pacc_out = self._try_pacc_moe_shared(hidden_states)
+        if pacc_out is not None:
+            return pacc_out.view(orig_shape)
 
         replicated_shared_output = (
             self.shared_expert(hidden_states)
@@ -612,6 +722,41 @@ class Qwen3NextAttention(nn.Module):
                 rope.mrope_section or [], rope.mrope_interleaved,
             )
 
+        prefill_op = getattr(
+            torch.ops._C, "riscv_qwen_prefill_qkv_bf16", None
+        )
+        if (
+            prefill_op is not None
+            and qkv.dim() == 2
+            and qkv.size(0) > 1
+            and qkv.dtype == torch.bfloat16
+            and qkv.is_contiguous()
+            and self.attn_output_gate
+            and type(self.rotary_emb) is MRotaryEmbedding
+            and self.rotary_emb.is_neox_style
+            and not self.rotary_emb.apply_rotary_emb.enable_fp32_compute
+            and (self.num_heads, self.num_kv_heads, self.head_dim) == (16, 2, 256)
+            and getattr(self.rotary_emb, "mrope_section", None) is not None
+            and torch.is_inference_mode_enabled()
+            and not torch.compiler.is_compiling()
+            and not self.use_fused_qk_norm_rope_gate
+        ):
+            rope = self.rotary_emb
+            q, k, v, gate = prefill_op(
+                qkv,
+                positions,
+                rope._match_cos_sin_cache_dtype(qkv),
+                self.q_norm._gemma_weight(),
+                self.k_norm._gemma_weight(),
+                self.num_heads,
+                self.num_kv_heads,
+                self.q_norm.variance_epsilon,
+                rope.mrope_section or [],
+                rope.mrope_interleaved,
+            )
+            if q is not None:
+                return q, k, v, gate
+
         if self.use_fused_qk_norm_rope_gate:
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
@@ -695,6 +840,41 @@ class Qwen3NextAttention(nn.Module):
     def _project_attention_output(
         self, attn_output: torch.Tensor, gate: torch.Tensor | None
     ) -> torch.Tensor:
+        fused_gate_op = getattr(torch.ops._C, "pacc_linear_gated_bf16", None)
+        if (
+            fused_gate_op is not None
+            and gate is not None
+            and attn_output.ndim == 2
+            and gate.ndim == 3
+            and attn_output.dtype == torch.bfloat16
+            and gate.dtype == torch.bfloat16
+            and attn_output.is_contiguous()
+            and gate.stride(2) == 1
+            and attn_output.shape[0] >= 128
+            and attn_output.shape[1] == gate.shape[1] * gate.shape[2]
+            and torch.is_inference_mode_enabled()
+            and not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+        ):
+            linear = self.o_proj
+            packed = getattr(linear, "_riscv_linear_weight", None)
+            orig = getattr(linear, "_riscv_linear_orig_weight", None)
+            if (
+                packed is not None
+                and packed.dim() == 3
+                and orig is not None
+                and orig.dim() == 2
+                and orig.size(1) == attn_output.shape[1]
+                and type(linear.quant_method) is UnquantizedLinearMethod
+                and linear.bias is None
+            ):
+                n = int(orig.size(0))
+                out = attn_output.new_empty((attn_output.shape[0], n))
+                try:
+                    if fused_gate_op(attn_output, gate, packed, n, out):
+                        return out
+                except Exception:
+                    pass
         op = self._rvv_gate_project
         if (
             op is not None

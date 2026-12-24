@@ -132,7 +132,24 @@ class Qwen3MoeMLP(nn.Module):
         if self.expert_gate is not None:
             gate = self.expert_gate(x)[0]
             if out.device.type == "cpu":
-                out = fused_sigmoid_gate_mul(out, gate)
+                gate_mul = getattr(
+                    torch.ops._C, "riscv_sigmoid_gate_mul_bf16_inplace_", None
+                )
+                if (
+                    gate_mul is not None
+                    and not torch.compiler.is_compiling()
+                    and not torch.is_grad_enabled()
+                    and out.dtype == torch.bfloat16
+                    and gate.dtype == torch.bfloat16
+                    and out.ndim == gate.ndim == 2
+                    and out.shape[0] == gate.shape[0]
+                    and gate.shape[1] in (1, out.shape[1])
+                    and out.is_contiguous()
+                    and gate.is_contiguous()
+                ):
+                    gate_mul(out, gate)
+                else:
+                    out = fused_sigmoid_gate_mul(out, gate)
             else:
                 out = F.sigmoid(gate) * out
 

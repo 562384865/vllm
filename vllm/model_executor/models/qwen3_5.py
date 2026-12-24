@@ -343,7 +343,7 @@ class Qwen3_5Model(Qwen3NextModel):
         if (
             self._rvv_native_decode_enabled
             and not self._rvv_native_decode_unavailable
-            and positions.shape[-1] == 1
+            and positions.shape[-1] >= 1
             and intermediate_tensors is None
             and not self.aux_hidden_state_layers
         ):
