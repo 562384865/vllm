@@ -1,5 +1,10 @@
 #include "cpu_attn_dispatch_generated.h"
 
+#if defined(__riscv_zvfbfwma)
+#include <ATen/core/dispatch/Dispatcher.h>
+#include <torch/library.h>
+#endif
+
 // Runtime check for AMX-FP8, implemented in cpu_isa.cpp.
 extern bool runtime_has_amx_fp8();
 
@@ -285,3 +290,62 @@ void cpu_attention_with_kv_cache(
             });
       });
 }
+
+#if defined(__riscv_zvfbfwma)
+namespace {
+
+using OptionalTensor = std::optional<at::Tensor>;
+using OptionalQkv = std::tuple<OptionalTensor, OptionalTensor, OptionalTensor, OptionalTensor>;
+
+std::tuple<OptionalTensor, OptionalTensor> try_rvv_qwen_decode_paged_attention(
+    const at::Tensor& hidden, const at::Tensor& packed, const at::Tensor& positions,
+    const at::Tensor& rope_cache, const at::Tensor& q_weight, const at::Tensor& k_weight,
+    double epsilon, at::IntArrayRef sections, bool interleaved,
+    at::Tensor& kv_cache, const at::Tensor& slot, const at::Tensor& query_start,
+    const at::Tensor& seq_lens, const at::Tensor& block_table,
+    const at::Tensor& scheduler_metadata, double scale, int64_t sliding_window) {
+  constexpr int64_t query_heads = 16;
+  constexpr int64_t value_heads = 2;
+  constexpr int64_t dim = 256;
+  if (!kv_cache.is_cpu() || kv_cache.scalar_type() != at::kBFloat16 ||
+      kv_cache.dim() != 4 || kv_cache.size(0) == 0 || kv_cache.size(1) != value_heads ||
+      kv_cache.size(3) != 2 * dim || kv_cache.stride(2) != 2 * dim ||
+      kv_cache.stride(3) != 1 || !slot.is_cpu() || slot.scalar_type() != at::kLong ||
+      !slot.is_contiguous() || slot.numel() != 1) {
+    return {};
+  }
+  static const auto project = c10::Dispatcher::singleton()
+      .findSchemaOrThrow("_C::try_riscv_qwen_project_decode_qkv_bf16", "")
+      .typed<OptionalQkv(const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                         const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                         double, at::IntArrayRef, bool)>();
+  auto [q, k, v, gate] = project.call(hidden, packed, positions, rope_cache, q_weight,
+                                      k_weight, epsilon, sections, interleaved);
+  if (!q) return {};
+  const int64_t block_size = kv_cache.size(2);
+  auto cache = kv_cache.view({kv_cache.size(0), value_heads, 2 * block_size, dim});
+  auto key_cache = cache.narrow(2, 0, block_size);
+  auto value_cache = cache.narrow(2, block_size, block_size);
+  cpu_attn_reshape_and_cache(k->view({1, value_heads, dim}), v->view({1, value_heads, dim}),
+                             key_cache, value_cache, slot, "rvv");
+  auto output = at::empty({1, query_heads, dim}, hidden.options());
+  cpu_attention_with_kv_cache(q->view({1, query_heads, dim}), key_cache, value_cache,
+                             output, query_start, seq_lens, scale, true, std::nullopt,
+                             sliding_window, block_table, 0.0, scheduler_metadata,
+                             std::nullopt, std::nullopt);
+  return {output.view({1, query_heads * dim}), gate};
+}
+
+}  // namespace
+
+TORCH_LIBRARY_FRAGMENT(_C, rvv_qwen_decode_paged_attention) {
+  rvv_qwen_decode_paged_attention.def(
+      "try_rvv_qwen_decode_paged_attention(Tensor hidden, Tensor packed, "
+      "Tensor positions, Tensor rope_cache, Tensor q_weight, Tensor k_weight, "
+      "float epsilon, int[] sections, bool interleaved, Tensor(a!) kv_cache, "
+      "Tensor slot, Tensor query_start, Tensor seq_lens, Tensor block_table, "
+      "Tensor scheduler_metadata, float scale, int sliding_window) -> (Tensor?, Tensor?)");
+  rvv_qwen_decode_paged_attention.impl("try_rvv_qwen_decode_paged_attention",
+      c10::DispatchKey::CPU, &try_rvv_qwen_decode_paged_attention);
+}
+#endif

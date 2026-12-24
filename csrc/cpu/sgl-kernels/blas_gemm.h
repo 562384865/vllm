@@ -3,19 +3,14 @@
 
 #include <ATen/native/CPUBlas.h>
 
+#if defined(__riscv_v) && defined(__riscv_zvfbfwma)
+  #include "riscv_gemm.hpp"
+  #define VLLM_RISCV_SBGEMM 1
+#endif
+
 // Unlike brgemm, PyTorch does not publicly expose at::native::cpublas::gemm
 // If OpenBLS is available in the PyTorch wheel, we rely on it for fast
 // bf16:bf16->fp32 GEMMs Otherwise, we fall back to PyTorch reference BLAS path.
-#if defined(VLLM_HAS_OPENBLAS)
-extern "C" void sbgemm_(char* transa, char* transb, int* m, int* n, int* k,
-                        float* alpha, const at::BFloat16* a, int* lda,
-                        const at::BFloat16* b, int* ldb, float* beta, float* c,
-                        int* ldc);
-
-extern "C" void sgemm_(char* transa, char* transb, int* m, int* n, int* k,
-                       float* alpha, const float* a, int* lda, const float* b,
-                       int* ldb, float* beta, float* c, int* ldc);
-
 inline char blas_transpose(at::native::TransposeType trans) {
   switch (trans) {
     case at::native::TransposeType::NoTranspose:
@@ -27,6 +22,16 @@ inline char blas_transpose(at::native::TransposeType trans) {
   }
   return 'n';
 }
+
+#if defined(VLLM_HAS_OPENBLAS)
+extern "C" void sbgemm_(char* transa, char* transb, int* m, int* n, int* k,
+                        float* alpha, const at::BFloat16* a, int* lda,
+                        const at::BFloat16* b, int* ldb, float* beta, float* c,
+                        int* ldc);
+
+extern "C" void sgemm_(char* transa, char* transb, int* m, int* n, int* k,
+                       float* alpha, const float* a, int* lda, const float* b,
+                       int* ldb, float* beta, float* c, int* ldc);
 
 inline void blas_gemm(at::native::TransposeType transa,
                       at::native::TransposeType transb, int64_t m, int64_t n,
@@ -41,8 +46,14 @@ inline void blas_gemm(at::native::TransposeType transa,
   int lda_ = static_cast<int>(lda);
   int ldb_ = static_cast<int>(ldb);
   int ldc_ = static_cast<int>(ldc);
+  #if defined(VLLM_RISCV_SBGEMM)
+  vllm_riscv_gemm::riscv_sbgemm(
+      transa_, transb_, m_, n_, k_, alpha, reinterpret_cast<const uint16_t*>(a),
+      lda_, reinterpret_cast<const uint16_t*>(b), ldb_, beta, c, ldc_);
+  #else
   sbgemm_(&transa_, &transb_, &m_, &n_, &k_, &alpha, a, &lda_, b, &ldb_, &beta,
           c, &ldc_);
+  #endif
 }
 
 inline void blas_gemm(at::native::TransposeType transa,
@@ -69,6 +80,20 @@ inline void blas_gemm(at::native::TransposeType, at::native::TransposeType,
   TORCH_CHECK(false, "CPU OpenBLAS hgemm is not available.");
 }
 #else
+  #if defined(VLLM_RISCV_SBGEMM)
+inline void blas_gemm(at::native::TransposeType transa,
+                      at::native::TransposeType transb, int64_t m, int64_t n,
+                      int64_t k, float alpha, const at::BFloat16* a,
+                      int64_t lda, const at::BFloat16* b, int64_t ldb,
+                      float beta, float* c, int64_t ldc) {
+  vllm_riscv_gemm::riscv_sbgemm(
+      blas_transpose(transa), blas_transpose(transb), static_cast<int>(m),
+      static_cast<int>(n), static_cast<int>(k), alpha,
+      reinterpret_cast<const uint16_t*>(a), static_cast<int>(lda),
+      reinterpret_cast<const uint16_t*>(b), static_cast<int>(ldb), beta, c,
+      static_cast<int>(ldc));
+}
+  #endif
 template <typename scalar_t>
 inline void blas_gemm(at::native::TransposeType transa,
                       at::native::TransposeType transb, int64_t m, int64_t n,

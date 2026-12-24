@@ -48,16 +48,11 @@ inline uint32_t murmur3_hash32_prefix(int64_t seed, int64_t position,
   return hash;
 }
 
-inline uint32_t murmur3_hash32(int64_t seed, int64_t position,
-                               uint32_t token_id, uint32_t domain = 0) {
-  uint32_t hash = murmur3_hash32_prefix(seed, position, domain);
-  hash = murmur3_mix(hash, token_id);
-  return murmur3_fmix32(hash ^ 16);
+inline uint32_t murmur3_hash32(uint32_t prefix, uint32_t token_id) {
+  return murmur3_fmix32(murmur3_mix(prefix, token_id) ^ 16);
 }
 
-inline float murmur3_uniform32(int64_t seed, int64_t position,
-                               uint32_t token_id) {
-  const uint32_t random = murmur3_hash32(seed, position, token_id);
+inline float murmur3_uniform32(uint32_t random) {
   // Splitting the hash makes both integer-to-float conversions exact:
   //   u = round_fp32((random + 0.5) / 2^32).
   // Converting random directly to FP32 could discard up to eight low bits.
@@ -67,10 +62,7 @@ inline float murmur3_uniform32(int64_t seed, int64_t position,
          (static_cast<float>(low) + 0.5f) * 2.3283064365386963e-10f;
 }
 
-inline double murmur3_uniform64(int64_t seed, int64_t position,
-                                uint32_t token_id) {
-  const uint64_t low = murmur3_hash32(seed, position, token_id);
-  const uint64_t high = murmur3_hash32(seed, position, token_id, 0x9e3779b9);
+inline double murmur3_uniform64(uint64_t low, uint64_t high) {
   // Combine two hashes and retain the 53 bits representable by an FP64
   // significand: u = (random53 + 0.5) / 2^53.
   const uint64_t random53 = ((high << 32) | low) >> 11;
@@ -84,6 +76,9 @@ inline float log1p_neg_stable(float value) {
   // For small x, evaluate the degree-8 expansion
   //   log(1-x) = -x * (1 + x/2 + x^2/3 + ... + x^7/8)
   // instead of forming 1-x, which loses the low bits of x.
+  if (!(value < 0.25f)) {
+    return std::log(std::max(1.0f - value, 5.960464477539063e-08f));
+  }
   float polynomial = 1.0f / 8.0f;
   polynomial = 1.0f / 7.0f + value * polynomial;
   polynomial = 1.0f / 6.0f + value * polynomial;
@@ -92,19 +87,21 @@ inline float log1p_neg_stable(float value) {
   polynomial = 1.0f / 3.0f + value * polynomial;
   polynomial = 1.0f / 2.0f + value * polynomial;
   polynomial = 1.0f + value * polynomial;
-  const float series = -value * polynomial;
-  const float direct = std::log(std::max(1.0f - value, 5.960464477539063e-08f));
-  return value < 0.25f ? series : direct;
+  return -value * polynomial;
 }
 
-inline float gumbel_noise32(int64_t seed, int64_t position, uint32_t token_id) {
-  const float uniform = murmur3_uniform32(seed, position, token_id);
+inline float gumbel_noise32(uint32_t hash) {
+  const float uniform = murmur3_uniform32(hash);
   return -std::log(-log1p_neg_stable(uniform));
 }
 
-inline double gumbel_noise64(int64_t seed, int64_t position,
-                             uint32_t token_id) {
-  const double uniform = murmur3_uniform64(seed, position, token_id);
+inline float gumbel_noise32(int64_t seed, int64_t position, uint32_t token_id) {
+  return gumbel_noise32(
+      murmur3_hash32(murmur3_hash32_prefix(seed, position, 0), token_id));
+}
+
+inline double gumbel_noise64(uint32_t low, uint32_t high) {
+  const double uniform = murmur3_uniform64(low, high);
   return -std::log(-std::log(uniform));
 }
 
@@ -130,16 +127,22 @@ void scalar_gumbel_argmax(const scalar_t* logits, int64_t token_begin,
                           int64_t& best_idx) {
   best_score = -std::numeric_limits<score_t>::infinity();
   best_idx = token_begin;
+  constexpr bool use_fp64 = std::is_same_v<score_t, double>;
+  const uint32_t prefix = murmur3_hash32_prefix(seed, position, 0);
+  const uint32_t prefix_hi =
+      use_fp64 ? murmur3_hash32_prefix(seed, position, 0x9e3779b9) : 0;
 
   for (int64_t token_id = token_begin; token_id < token_end; ++token_id) {
     float logit = static_cast<float>(logits[token_id]);
     if constexpr (APPLY_TEMPERATURE) logit /= temperature;
+    if (logit == -std::numeric_limits<float>::infinity()) continue;
 
+    const uint32_t low = murmur3_hash32(prefix, token_id);
     score_t noise;
-    if constexpr (std::is_same_v<score_t, double>) {
-      noise = gumbel_noise64(seed, position, token_id);
+    if constexpr (use_fp64) {
+      noise = gumbel_noise64(low, murmur3_hash32(prefix_hi, token_id));
     } else {
-      noise = gumbel_noise32(seed, position, token_id);
+      noise = gumbel_noise32(low);
     }
     const score_t score = static_cast<score_t>(logit) + noise;
     if (score > best_score) {

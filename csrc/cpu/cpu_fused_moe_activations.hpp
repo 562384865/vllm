@@ -19,6 +19,12 @@
 #endif
 
 namespace cpu_fused_moe_utils {
+inline vec_op::FP32Vec8 silu_vec8(const vec_op::FP32Vec8& x) {
+  const vec_op::FP32Vec8 zero(0.0f);
+  const vec_op::FP32Vec8 one(1.0f);
+  return x / (one + (zero - x).exp());
+}
+
 enum class FusedMOEAct {
   SiluAndMul,
   SwigluOAIAndMul,

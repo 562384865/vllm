@@ -91,6 +91,14 @@ static void greedy_argmax_kernel(int64_t* __restrict__ output,
                                  const float* __restrict__ logits,
                                  const int64_t batch_size,
                                  const int64_t vocab_size) {
+#if defined(__riscv_vector) && defined(__riscv_zvfh)
+#pragma omp parallel for schedule(static) if (batch_size > 1)
+  for (int64_t b = 0; b < batch_size; ++b) {
+    float score;
+    cpu_sampling::rvv::greedy_argmax<true>(logits + b * vocab_size, 0,
+                                          vocab_size, score, output[b]);
+  }
+#else
   constexpr int VEC_ELEM_NUM = vec_op::FP32Vec16::VEC_ELEM_NUM;
   const int64_t vec_end = vocab_size - (vocab_size % VEC_ELEM_NUM);
 
@@ -137,6 +145,7 @@ static void greedy_argmax_kernel(int64_t* __restrict__ output,
     }
     output[b] = best_idx;
   }
+#endif
 }
 
 }  // namespace
@@ -169,9 +178,13 @@ torch::Tensor greedy_argmax(const torch::Tensor& logits) {
   TORCH_CHECK(logits.scalar_type() == torch::kFloat32,
               "logits must be float32");
 
-  // A single row is faster in ATen: OpenMP fork/join dominates the scan
-  // (~1 ms vs ~50 µs on s390x at vocab=32k).
+#if defined(__riscv_vector) && defined(__riscv_zvfh)
+  if (logits.size(0) == 0 || logits.size(1) == 0 ||
+      (logits.size(0) == 1 && logits.stride(1) != 1)) {
+#else
+  // A single row is faster in ATen when OpenMP fork/join dominates the scan.
   if (logits.size(0) <= 1) {
+#endif
     return logits.argmax(/*dim=*/-1);
   }
 

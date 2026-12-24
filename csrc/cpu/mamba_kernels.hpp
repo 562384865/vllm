@@ -37,50 +37,48 @@ inline void causal_conv1d_update_kernel(
     scalar_t* __restrict__ out_ptr, const int32_t* __restrict__ cache_idxs,
     int32_t pad_slot_id, int64_t batch, int64_t dim, int64_t seqlen,
     int64_t width, int64_t state_len, bool do_silu) {
-#pragma omp parallel for
-  for (int64_t b = 0; b < batch; ++b) {
+  // Channels are independent; the token loop stays sequential per channel.
+#pragma omp parallel for if (batch * dim > 1)
+  for (int64_t bd = 0; bd < batch * dim; ++bd) {
+    const int64_t b = bd / dim;
+    const int64_t d = bd % dim;
     int64_t cache_idx = (cache_idxs != nullptr) ? cache_idxs[b] : b;
     if (cache_idx == pad_slot_id) continue;
 
+    scalar_t* sd = state_ptr + cache_idx * stride_s_slot + d * stride_s_dim;
+    const scalar_t* w = weight_ptr + d * width;
+    const float bias_val = (bias_ptr != nullptr) ? bias_ptr[d] : 0.0f;
+
     for (int64_t t = 0; t < seqlen; ++t) {
-      const scalar_t* x_b = x_ptr + (b * dim * seqlen + t);
-      scalar_t* out_b = out_ptr + (b * dim * seqlen + t);
-      // Base of this slot in the (possibly non-contiguous) paged state
-      scalar_t* s_base = state_ptr + cache_idx * stride_s_slot;
+      const float x_val = static_cast<float>(x_ptr[(b * dim + d) * seqlen + t]);
 
-      for (int64_t d = 0; d < dim; ++d) {
-        float x_val = static_cast<float>(x_b[d * seqlen]);
-        scalar_t* sd = s_base + d * stride_s_dim;  // start of this dim's state
-        const scalar_t* w = weight_ptr + d * width;
-
-        // Accumulate in float32 for precision
-        float acc = (bias_ptr != nullptr) ? bias_ptr[d] : 0.0f;
-        for (int64_t k = 0; k < state_len; ++k) {
-          acc += static_cast<float>(w[k]) *
-                 static_cast<float>(sd[k * stride_s_state]);
-        }
-        acc += static_cast<float>(w[state_len]) * x_val;
-
-        // Shift state left and append new input.
-        // Use memmove when contiguous (stride==1); element loop otherwise.
-        if (stride_s_state == 1) {
-          if (state_len > 1)
-            std::memmove(sd, sd + 1, (state_len - 1) * sizeof(scalar_t));
-          if (state_len > 0) sd[state_len - 1] = static_cast<scalar_t>(x_val);
-        } else {
-          for (int64_t k = 0; k < state_len - 1; ++k)
-            sd[k * stride_s_state] = sd[(k + 1) * stride_s_state];
-          if (state_len > 0)
-            sd[(state_len - 1) * stride_s_state] = static_cast<scalar_t>(x_val);
-        }
-
-        if (do_silu) {
-          float sigmoid = (acc >= 0) ? 1.0f / (1.0f + std::exp(-acc))
-                                     : std::exp(acc) / (1.0f + std::exp(acc));
-          acc *= sigmoid;
-        }
-        out_b[d * seqlen] = static_cast<scalar_t>(acc);
+      // Accumulate in float32 for precision.
+      float acc = bias_val;
+#pragma GCC unroll 8
+      for (int64_t k = 0; k < state_len; ++k) {
+        acc += static_cast<float>(w[k]) *
+               static_cast<float>(sd[k * stride_s_state]);
       }
+      acc += static_cast<float>(w[state_len]) * x_val;
+
+      // Shift state left and append new input.
+      if (stride_s_state == 1) {
+        if (state_len > 1)
+          std::memmove(sd, sd + 1, (state_len - 1) * sizeof(scalar_t));
+        if (state_len > 0) sd[state_len - 1] = static_cast<scalar_t>(x_val);
+      } else {
+        for (int64_t k = 0; k < state_len - 1; ++k)
+          sd[k * stride_s_state] = sd[(k + 1) * stride_s_state];
+        if (state_len > 0)
+          sd[(state_len - 1) * stride_s_state] = static_cast<scalar_t>(x_val);
+      }
+
+      if (do_silu) {
+        float sigmoid = (acc >= 0) ? 1.0f / (1.0f + std::exp(-acc))
+                                   : std::exp(acc) / (1.0f + std::exp(acc));
+        acc *= sigmoid;
+      }
+      out_ptr[(b * dim + d) * seqlen + t] = static_cast<scalar_t>(acc);
     }
   }
 }

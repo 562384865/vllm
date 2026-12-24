@@ -1,5 +1,20 @@
 #include "cpu_types.hpp"
 
+#if defined(__riscv_zvfbfmin)
+  #include "cpu/rms_norm_mixed.h"
+  #if defined(__riscv_zvfbfwma)
+    #include "cpu/riscv/packed_bf16.h"
+    #include "cpu/riscv/qwen_decode_qkv.h"
+  #endif
+
+  #include <ATen/Parallel.h>
+  #include <algorithm>
+  #include <c10/util/SmallVector.h>
+  #include <cstring>
+  #include <riscv_vector.h>
+  #include <torch/library.h>
+#endif
+
 namespace {
 template <typename scalar_t>
 void rotary_embedding_impl(
@@ -364,3 +379,295 @@ void rotary_embedding(torch::Tensor& positions, torch::Tensor& query,
         CPU_KERNEL_GUARD_OUT(rotary_embedding_impl)
       });
 }
+
+#if defined(__riscv_zvfbfmin)
+namespace {
+
+vfloat32m4_t bf16_product(vfloat32m4_t a, vfloat32m4_t b, size_t vl) {
+  const auto product = __riscv_vfmul_vv_f32m4(a, b, vl);
+  return __riscv_vfwcvtbf16_f_f_v_f32m4(
+      __riscv_vfncvtbf16_f_f_w_bf16m2(product, vl), vl);
+}
+
+void rotate_bf16_row(const __bf16* src, __bf16* dst, int64_t width,
+                     int64_t head_size, int64_t half, const __bf16* cos_sin) {
+  for (int64_t head = 0; head < width; head += head_size) {
+    const auto* x = src + head;
+    auto* y = dst + head;
+    for (int64_t col = 0; col < half;) {
+      const auto vl = __riscv_vsetvl_e32m4(half - col);
+      const auto cos = __riscv_vfwcvtbf16_f_f_v_f32m4(
+          __riscv_vle16_v_bf16m2(cos_sin + col, vl), vl);
+      const auto sin = __riscv_vfwcvtbf16_f_f_v_f32m4(
+          __riscv_vle16_v_bf16m2(cos_sin + half + col, vl), vl);
+      const auto a = __riscv_vfwcvtbf16_f_f_v_f32m4(
+          __riscv_vle16_v_bf16m2(x + col, vl), vl);
+      const auto b = __riscv_vfwcvtbf16_f_f_v_f32m4(
+          __riscv_vle16_v_bf16m2(x + half + col, vl), vl);
+      // The native Torch path rounds the products before adding or subtracting.
+      const auto first = __riscv_vfsub_vv_f32m4(bf16_product(a, cos, vl),
+                                                bf16_product(b, sin, vl), vl);
+      const auto second = __riscv_vfadd_vv_f32m4(bf16_product(b, cos, vl),
+                                                 bf16_product(a, sin, vl), vl);
+      __riscv_vse16_v_bf16m2(y + col,
+                             __riscv_vfncvtbf16_f_f_w_bf16m2(first, vl), vl);
+      __riscv_vse16_v_bf16m2(y + half + col,
+                             __riscv_vfncvtbf16_f_f_w_bf16m2(second, vl), vl);
+      col += vl;
+    }
+    std::memcpy(y + 2 * half, x + 2 * half,
+                (head_size - 2 * half) * sizeof(__bf16));
+  }
+}
+
+void normalize_rotate_qwen_head(const c10::BFloat16* input, __bf16* output,
+                                const float* scale, float epsilon,
+                                int64_t head_size, int64_t half,
+                                const __bf16* cos_sin) {
+  alignas(64) c10::BFloat16 normalized[512];
+  vllm::cpu::rms_norm_mixed_row(normalized, input, scale, epsilon, head_size);
+  rotate_bf16_row(reinterpret_cast<const __bf16*>(normalized), output,
+                  head_size, head_size, half, cos_sin);
+}
+
+class MropeRows {
+ public:
+  MropeRows(const at::Tensor& positions, const at::Tensor& cache,
+            at::IntArrayRef sections, bool interleaved)
+      : positions_(positions), cache_(cache), half_(cache.size(1) / 2) {
+    const auto half = half_;
+    if (positions.dim() == 2) {
+      TORCH_CHECK(
+          sections.size() == 3 &&
+          std::all_of(sections.begin(), sections.end(),
+                      [half](int64_t s) { return s >= 0 && s <= half; }) &&
+          sections[0] + sections[1] + sections[2] == half);
+      for (int64_t col = 0; col < half; ++col) {
+        if (interleaved) {
+          const auto axis = col % 3;
+          axes_.push_back(axis != 0 && col / 3 < sections[axis] ? axis : 0);
+        } else {
+          axes_.push_back(col < sections[0]                 ? 0
+                         : col < sections[0] + sections[1] ? 1
+                                                           : 2);
+        }
+      }
+    }
+  }
+
+  const __bf16* gather(int64_t token, c10::SmallVector<__bf16, 256>& terms) const {
+    const auto* base = row(token, 0);
+    if (positions_.dim() == 1) return base;
+    const __bf16* rows[] = {base, row(token, 1), row(token, 2)};
+    if (rows[0] == rows[1] && rows[0] == rows[2]) return base;
+    terms.resize(2 * half_);
+    for (int64_t col = 0; col < half_; ++col) {
+      terms[col] = rows[axes_[col]][col];
+      terms[half_ + col] = rows[axes_[col]][half_ + col];
+    }
+    return terms.data();
+  }
+
+ private:
+  const __bf16* row(int64_t token, int axis) const {
+    const int64_t axis_offset = positions_.dim() == 2 ? axis * positions_.stride(0) : 0;
+    int64_t index = positions_.const_data_ptr<int64_t>()[
+        token * positions_.stride(-1) + axis_offset];
+    if (index < 0) index += cache_.size(0);
+    TORCH_CHECK_INDEX(index >= 0 && index < cache_.size(0),
+                      "MRoPE position is out of range");
+    return reinterpret_cast<const __bf16*>(cache_.const_data_ptr()) +
+           index * cache_.stride(0);
+  }
+
+  const at::Tensor& positions_;
+  const at::Tensor& cache_;
+  int64_t half_;
+  c10::SmallVector<int, 128> axes_;
+};
+
+std::tuple<at::Tensor, at::Tensor> riscv_mrope_bf16(
+    const at::Tensor& positions, const at::Tensor& query, const at::Tensor& key,
+    const at::Tensor& cache, int64_t head_size, at::IntArrayRef sections,
+    bool interleaved) {
+  TORCH_CHECK(positions.is_cpu() && positions.scalar_type() == at::kLong &&
+              (positions.dim() == 1 ||
+               (positions.dim() == 2 && positions.size(0) == 3)));
+  const int64_t tokens = positions.size(-1);
+  const auto row_layout = [&](const at::Tensor& t) {
+    return t.is_cpu() && t.scalar_type() == at::kBFloat16 && t.dim() == 2 &&
+           t.stride(1) == 1;
+  };
+  TORCH_CHECK(head_size > 0 && row_layout(query) && row_layout(key) &&
+              query.size(0) == tokens && key.size(0) == tokens &&
+              query.size(1) % head_size == 0 && key.size(1) % head_size == 0);
+  TORCH_CHECK(row_layout(cache) && cache.size(1) > 0 &&
+              cache.size(1) <= head_size && cache.size(1) % 2 == 0);
+  const int64_t half = cache.size(1) / 2;
+  const MropeRows rows(positions, cache, sections, interleaved);
+
+  auto q_out = at::empty(query.sizes(), query.options());
+  auto k_out = at::empty(key.sizes(), key.options());
+  const auto* q = reinterpret_cast<const __bf16*>(query.const_data_ptr());
+  const auto* k = reinterpret_cast<const __bf16*>(key.const_data_ptr());
+  auto* q_dst = reinterpret_cast<__bf16*>(q_out.mutable_data_ptr());
+  auto* k_dst = reinterpret_cast<__bf16*>(k_out.mutable_data_ptr());
+  at::parallel_for(0, tokens, 8, [&](int64_t begin, int64_t end) {
+    c10::SmallVector<__bf16, 256> terms;
+    for (int64_t token = begin; token < end; ++token) {
+      const auto* cos_sin = rows.gather(token, terms);
+      rotate_bf16_row(q + token * query.stride(0),
+                      q_dst + token * query.size(1), query.size(1), head_size,
+                      half, cos_sin);
+      rotate_bf16_row(k + token * key.stride(0), k_dst + token * key.size(1),
+                      key.size(1), head_size, half, cos_sin);
+    }
+  });
+  return {q_out, k_out};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+riscv_qwen_decode_qkv_bf16(
+    const at::Tensor& qkv, const at::Tensor& positions, const at::Tensor& cache,
+    const at::Tensor& q_weight, const at::Tensor& k_weight, int64_t q_heads,
+    int64_t kv_heads, double epsilon, at::IntArrayRef sections, bool interleaved) {
+  const int64_t head_size = q_weight.numel();
+  const auto valid_norm = [&](const at::Tensor& weight) {
+    return weight.is_cpu() && weight.scalar_type() == at::kFloat &&
+           weight.dim() == 1 && weight.numel() == head_size && weight.is_contiguous();
+  };
+  TORCH_CHECK(qkv.is_cpu() && qkv.scalar_type() == at::kBFloat16 &&
+              qkv.dim() == 2 && qkv.size(0) == 1 && qkv.is_contiguous());
+  TORCH_CHECK(head_size > 0 && head_size <= 512 && head_size % 8 == 0 &&
+              valid_norm(q_weight) && valid_norm(k_weight));
+  TORCH_CHECK(q_heads > 0 && kv_heads > 0 &&
+              q_heads <= qkv.size(1) / 2 / head_size &&
+              kv_heads <= (qkv.size(1) / 2 / head_size - q_heads) &&
+              qkv.size(1) == (q_heads + kv_heads) * 2 * head_size);
+  TORCH_CHECK(positions.is_cpu() && positions.scalar_type() == at::kLong &&
+              (positions.sizes() == at::IntArrayRef({1}) ||
+               positions.sizes() == at::IntArrayRef({3, 1})));
+  TORCH_CHECK(cache.is_cpu() && cache.scalar_type() == at::kBFloat16 &&
+              cache.dim() == 2 && cache.stride(1) == 1 &&
+              cache.size(1) > 0 && cache.size(1) <= head_size &&
+              cache.size(1) % 2 == 0);
+  const int64_t q_width = q_heads * head_size;
+  const int64_t kv_width = kv_heads * head_size;
+  auto q = at::empty({1, q_width}, qkv.options());
+  auto k = at::empty({1, kv_width}, qkv.options());
+  auto gate = at::empty({1, q_width}, qkv.options());
+  const int64_t half = cache.size(1) / 2;
+  c10::SmallVector<__bf16, 256> terms;
+  const MropeRows rows(positions, cache, sections, interleaved);
+  const __bf16* cos_sin = rows.gather(0, terms);
+  const auto* input = qkv.const_data_ptr<c10::BFloat16>();
+  auto* q_dst = reinterpret_cast<__bf16*>(q.mutable_data_ptr());
+  auto* k_dst = reinterpret_cast<__bf16*>(k.mutable_data_ptr());
+  auto* gate_dst = gate.data_ptr<c10::BFloat16>();
+  const auto* q_scale = q_weight.const_data_ptr<float>();
+  const auto* k_scale = k_weight.const_data_ptr<float>();
+  at::parallel_for(0, q_heads + kv_heads, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t head = begin; head < end; ++head) {
+      const bool query = head < q_heads;
+      const int64_t col = query ? head * head_size : (head - q_heads) * head_size;
+      const auto* src = query ? input + 2 * col : input + 2 * q_width + col;
+      normalize_rotate_qwen_head(src, (query ? q_dst : k_dst) + col,
+                                 query ? q_scale : k_scale, epsilon,
+                                 head_size, half, cos_sin);
+      if (query) std::memcpy(gate_dst + col, src + head_size, head_size * sizeof(*src));
+    }
+  });
+  return {q, k, qkv.narrow(1, 2 * q_width + kv_width, kv_width), gate};
+}
+
+#if defined(__riscv_zvfbfwma)
+using OptionalQkv = std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>,
+                               std::optional<at::Tensor>, std::optional<at::Tensor>>;
+
+OptionalQkv try_riscv_qwen_project_decode_qkv_bf16(
+    const at::Tensor& hidden, const at::Tensor& packed, const at::Tensor& positions,
+    const at::Tensor& cache, const at::Tensor& q_weight, const at::Tensor& k_weight,
+    double epsilon, at::IntArrayRef sections, bool interleaved) {
+  namespace qkv = vllm::riscv::qwen_decode_qkv;
+  constexpr int64_t kHidden = 2048;
+  static_assert(qkv::kTile == vllm::riscv::kPackTile);
+  const auto dense = [](const at::Tensor& tensor, at::IntArrayRef shape,
+                        at::ScalarType dtype) {
+    return tensor.is_cpu() && tensor.scalar_type() == dtype &&
+           tensor.sizes() == shape && tensor.is_contiguous();
+  };
+  if (!vllm::riscv::outer_m1_enabled() || at::get_num_threads() != qkv::kThreads ||
+      at::in_parallel_region() || !dense(hidden, {1, kHidden}, at::kBFloat16) ||
+      !dense(packed, {qkv::kTotalWidth / qkv::kTile, kHidden, qkv::kTile},
+             at::kBFloat16) ||
+      !dense(q_weight, {qkv::kHeadSize}, at::kFloat) ||
+      !dense(k_weight, {qkv::kHeadSize}, at::kFloat) ||
+      !positions.is_cpu() || positions.scalar_type() != at::kLong ||
+      (positions.sizes() != at::IntArrayRef({1}) &&
+       positions.sizes() != at::IntArrayRef({3, 1})) ||
+      !cache.is_cpu() || cache.scalar_type() != at::kBFloat16 || cache.dim() != 2 ||
+      cache.stride(1) != 1 || cache.size(1) <= 0 || cache.size(1) > qkv::kHeadSize ||
+      cache.size(1) % 2 != 0) {
+    return {};
+  }
+
+  auto q = at::empty({1, qkv::kQWidth}, hidden.options());
+  auto k = at::empty({1, qkv::kKVWidth}, hidden.options());
+  auto v = at::empty({1, qkv::kKVWidth}, hidden.options());
+  auto gate = at::empty({1, qkv::kQWidth}, hidden.options());
+  c10::SmallVector<__bf16, 256> terms;
+  const MropeRows rows(positions, cache, sections, interleaved);
+  const auto* cos_sin = rows.gather(0, terms);
+  const int64_t half = cache.size(1) / 2;
+  using bf16 = c10::BFloat16;
+  const auto* input = reinterpret_cast<const uint16_t*>(hidden.const_data_ptr<bf16>());
+  const auto* weight = reinterpret_cast<const uint16_t*>(packed.const_data_ptr<bf16>());
+  const auto* q_scale = q_weight.const_data_ptr<float>();
+  const auto* k_scale = k_weight.const_data_ptr<float>();
+  auto* q_dst = q.data_ptr<bf16>();
+  auto* k_dst = k.data_ptr<bf16>();
+  auto* v_dst = v.data_ptr<bf16>();
+  auto* gate_dst = gate.data_ptr<bf16>();
+  at::parallel_for(0, qkv::kThreads, 1, [&](int64_t begin, int64_t end) {
+    alignas(64) float scratch[qkv::kTile];
+    const auto project = [&](int col, bf16* dst) {
+      vllm::riscv::packed_outer_columns(input, weight + col * kHidden, kHidden,
+          0, qkv::kTile, {}, scratch, reinterpret_cast<uint16_t*>(dst));
+    };
+    const auto normalize_rotate = [&](const bf16* src, bf16* dst, bool query) {
+      normalize_rotate_qwen_head(src, reinterpret_cast<__bf16*>(dst),
+          query ? q_scale : k_scale, epsilon, qkv::kHeadSize, half, cos_sin);
+    };
+    for (int64_t worker = begin; worker < end; ++worker) {
+      qkv::run_worker(worker, project, normalize_rotate, q_dst, k_dst, v_dst, gate_dst);
+    }
+  });
+  return {q, k, v, gate};
+}
+#endif
+
+}  // namespace
+
+TORCH_LIBRARY_FRAGMENT(_C, rvv_mrope_ops) {
+#if defined(__riscv_zvfbfwma)
+  rvv_mrope_ops.def(
+      "try_riscv_qwen_project_decode_qkv_bf16(Tensor hidden, Tensor packed, "
+      "Tensor positions, Tensor cache, Tensor q_weight, Tensor k_weight, "
+      "float epsilon, int[] sections, bool interleaved) -> (Tensor?, Tensor?, Tensor?, Tensor?)");
+  rvv_mrope_ops.impl("try_riscv_qwen_project_decode_qkv_bf16", c10::DispatchKey::CPU,
+                     &try_riscv_qwen_project_decode_qkv_bf16);
+#endif
+  rvv_mrope_ops.def(
+      "riscv_qwen_decode_qkv_bf16(Tensor(a) qkv, Tensor positions, Tensor cache, "
+      "Tensor q_weight, Tensor k_weight, int q_heads, int kv_heads, float epsilon, "
+      "int[] sections, bool interleaved) -> (Tensor, Tensor, Tensor(a), Tensor)");
+  rvv_mrope_ops.impl("riscv_qwen_decode_qkv_bf16", c10::DispatchKey::CPU,
+                     &riscv_qwen_decode_qkv_bf16);
+  rvv_mrope_ops.def(
+      "riscv_mrope_bf16(Tensor positions, Tensor query, Tensor key, "
+      "Tensor cache, int head_size, int[] sections, bool interleaved) "
+      "-> (Tensor, Tensor)");
+  rvv_mrope_ops.impl("riscv_mrope_bf16", c10::DispatchKey::CPU,
+                     &riscv_mrope_bf16);
+}
+#endif

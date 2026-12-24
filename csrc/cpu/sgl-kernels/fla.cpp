@@ -3,12 +3,62 @@
 
 // clang-format off
 
+#include <vector>
+
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
 #include "vec_pack.h"
 
+#if defined(__riscv_v)
+#include <cstdlib>
+#include <torch/library.h>
+
+#include "cpu/riscv/causal_conv1d.h"
+#include "cpu/riscv/gdn_decode.h"
+#include "cpu/riscv/gdn_input_projection.h"
+#include "cpu/riscv/packed_bf16.h"
+#include "cpu/rms_norm_gated.hpp"
+#endif
+
+#if defined(__linux__) && defined(__riscv_v)
+#include <cstdint>
+#include <unistd.h>
+#endif
+
 namespace {
+
+#if defined(__riscv_v)
+namespace gdn_rvv {
+
+inline float bf16_to_f32_scalar(uint16_t bits) {
+  const uint32_t raw = static_cast<uint32_t>(bits) << 16;
+  float value;
+  std::memcpy(&value, &raw, sizeof(value));
+  return value;
+}
+
+inline void store_bf16_strided(uint16_t* out, ptrdiff_t stride_bytes,
+                               vfloat32m8_t value, size_t vl) {
+  auto bits = __riscv_vreinterpret_v_f32m8_u32m8(value);
+  auto rounded = __riscv_vnclipu_wx_u16m4(bits, 16, __RISCV_VXRM_RNE, vl);
+  auto nan = __riscv_vmfne_vv_f32m8_b4(value, value, vl);
+  auto packed = __riscv_vmerge_vxm_u16m4(rounded, 0x7fc0, nan, vl);
+  __riscv_vsse16_v_u16m4(out, stride_bytes, packed, vl);
+}
+
+inline void store_bf16_zero(uint16_t* out, size_t vl) {
+  __riscv_vse16_v_u16m4(out, __riscv_vmv_v_x_u16m4(0, vl), vl);
+}
+
+inline void store_bf16_zero_strided(uint16_t* out, ptrdiff_t stride_bytes,
+                                    size_t vl) {
+  __riscv_vsse16_v_u16m4(out, stride_bytes,
+                         __riscv_vmv_v_x_u16m4(0, vl), vl);
+}
+
+}  // namespace gdn_rvv
+#endif
 
 // [NOTE] GDN Optimizations on AMX CPU
 //   * intra loop: fuse `kkt_solve` and `recompute_w_u` so as to avoid materialize `A`.
@@ -308,27 +358,28 @@ struct cumsum_kernel<float, CHUNK_SIZE, BLOCK_H> {
 template <typename scalar_t, int CHUNK_SIZE>
 struct decay_mask_kernel {
   // decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
-  static inline void apply(scalar_t* __restrict__ out, const scalar_t* __restrict__ input) {
+  static inline void apply(scalar_t* __restrict__ out, const scalar_t* __restrict__ input, int size) {
     using Vec = at::vec::Vectorized<scalar_t>;
     constexpr int VecSize = Vec::size();
     const Vec zero(static_cast<scalar_t>(0));
-    for (int row = 0; row < CHUNK_SIZE; ++row) {
+    for (int row = 0; row < size; ++row) {
+      scalar_t* dst = out + row * CHUNK_SIZE;
       Vec g_row(input[row]);
       Vec limit_vec(static_cast<scalar_t>(row));
       int col = 0;
-      for (; col <= CHUNK_SIZE - VecSize; col += VecSize) {
+      for (; col <= row && col <= CHUNK_SIZE - VecSize; col += VecSize) {
         Vec g_col = Vec::loadu(input + col);
         Vec vc = (g_row - g_col).exp_u20();
-        Vec idx = Vec::arange(static_cast<scalar_t>(col), static_cast<scalar_t>(1));
-        Vec result = Vec::blendv(zero, vc, idx <= limit_vec);
-        result.store(out + row * CHUNK_SIZE + col);
+        if (col + VecSize > row + 1) {
+          Vec idx = Vec::arange(static_cast<scalar_t>(col), static_cast<scalar_t>(1));
+          vc = Vec::blendv(zero, vc, idx <= limit_vec);
+        }
+        vc.store(dst + col);
       }
-      for (; col < CHUNK_SIZE; ++col) {
-        out[row * CHUNK_SIZE + col] =
-            col <= row
-                ? static_cast<scalar_t>(std::exp(static_cast<float>(input[row]) - static_cast<float>(input[col])))
-                : static_cast<scalar_t>(0);
+      for (; col <= row; ++col) {
+        dst[col] = static_cast<scalar_t>(std::exp(static_cast<float>(input[row]) - static_cast<float>(input[col])));
       }
+      std::fill_n(dst + col, CHUNK_SIZE - col, static_cast<scalar_t>(0));
     }
   }
 };
@@ -336,7 +387,7 @@ struct decay_mask_kernel {
 #if defined(CPU_CAPABILITY_AVX512)
 template <int CHUNK_SIZE>
 struct decay_mask_kernel<float, CHUNK_SIZE> {
-  static inline void apply(float* __restrict__ out, const float* __restrict__ input) {
+  static inline void apply(float* __restrict__ out, const float* __restrict__ input, int /*size*/) {
     static_assert(CHUNK_SIZE % 16 == 0);
 
     constexpr int ROWS = CHUNK_SIZE;
@@ -396,6 +447,7 @@ struct apply_mask_kernel {
     constexpr int bVecSize = bVec::size();
     const fVec zero(0.f);
     for (int row = 0; row < size; ++row) {
+      scalar_t* dst = attn2 + row * CHUNK_SIZE;
       int col_limit = has_beta ? row : row + 1;
       float beta_val = 1.f;
       if constexpr (has_beta) {
@@ -404,27 +456,26 @@ struct apply_mask_kernel {
       fVec beta_fvec(beta_val);
       fVec limit_fvec(static_cast<float>(col_limit));
       int col = 0;
-      for (; col <= CHUNK_SIZE - bVecSize; col += bVecSize) {
+      for (; col < col_limit && col <= CHUNK_SIZE - bVecSize; col += bVecSize) {
         fVec a0 = fVec::loadu(attn + row * CHUNK_SIZE + col);
         fVec a1 = fVec::loadu(attn + row * CHUNK_SIZE + col + fVecSize);
         fVec d0 = fVec::loadu(d + row * CHUNK_SIZE + col);
         fVec d1 = fVec::loadu(d + row * CHUNK_SIZE + col + fVecSize);
         fVec v0 = a0 * beta_fvec * d0;
         fVec v1 = a1 * beta_fvec * d1;
-        fVec idx0 = fVec::arange(static_cast<float>(col), 1.f);
-        fVec idx1 = fVec::arange(static_cast<float>(col + fVecSize), 1.f);
-        v0 = fVec::blendv(zero, v0, idx0 < limit_fvec);
-        v1 = fVec::blendv(zero, v1, idx1 < limit_fvec);
-        bVec out_bvec = at::vec::convert_from_float<scalar_t>(v0, v1);
-        out_bvec.store(attn2 + row * CHUNK_SIZE + col);
-      }
-      for (; col < CHUNK_SIZE; ++col) {
-        float v = 0.f;
-        if (col < col_limit) {
-          v = attn[row * CHUNK_SIZE + col] * beta_val * d[row * CHUNK_SIZE + col];
+        if (col + bVecSize > col_limit) {
+          fVec idx0 = fVec::arange(static_cast<float>(col), 1.f);
+          fVec idx1 = fVec::arange(static_cast<float>(col + fVecSize), 1.f);
+          v0 = fVec::blendv(zero, v0, idx0 < limit_fvec);
+          v1 = fVec::blendv(zero, v1, idx1 < limit_fvec);
         }
-        attn2[row * CHUNK_SIZE + col] = static_cast<scalar_t>(v);
+        bVec out_bvec = at::vec::convert_from_float<scalar_t>(v0, v1);
+        out_bvec.store(dst + col);
       }
+      for (; col < col_limit; ++col) {
+        dst[col] = static_cast<scalar_t>(attn[row * CHUNK_SIZE + col] * beta_val * d[row * CHUNK_SIZE + col]);
+      }
+      std::fill_n(dst + col, CHUNK_SIZE - col, static_cast<scalar_t>(0));
     }
   }
 };
@@ -479,6 +530,59 @@ struct apply_mask_kernel<at::BFloat16, CHUNK_SIZE, has_beta> {
       }
     };
     Unroll<ROWS * COLS>{}(compute);
+  }
+};
+#endif
+
+
+#if defined(__riscv_v)
+template <int CHUNK_SIZE, bool has_beta>
+struct apply_mask_kernel<at::BFloat16, CHUNK_SIZE, has_beta> {
+  static inline void apply(
+      at::BFloat16* __restrict__ attn2,
+      const float* __restrict__ attn,
+      const at::BFloat16* __restrict__ beta,
+      const float* __restrict__ d,
+      int size,
+      int b_stride = 0) {
+    static_assert(CHUNK_SIZE % 32 == 0);
+    constexpr int kLanes = 32;
+    auto* out = reinterpret_cast<uint16_t*>(attn2);
+    const auto* beta_bits = reinterpret_cast<const uint16_t*>(beta);
+    for (int row = 0; row < size; ++row) {
+      uint16_t* dst = out + row * CHUNK_SIZE;
+      const int col_limit = has_beta ? row : row + 1;
+      float beta_val = 1.f;
+      if constexpr (has_beta) {
+        beta_val = -gdn_rvv::bf16_to_f32_scalar(
+            beta_bits[static_cast<size_t>(row) * b_stride]);
+      }
+      for (int col = 0; col < CHUNK_SIZE; col += kLanes) {
+        const int valid = col_limit - col;
+        if (valid <= 0) {
+          gdn_rvv::store_bf16_zero(
+              dst + col, static_cast<size_t>(std::min(kLanes, CHUNK_SIZE - col)));
+          continue;
+        }
+        const size_t vl = __riscv_vsetvl_e32m8(
+            static_cast<size_t>(std::min(valid, kLanes)));
+        auto av = __riscv_vle32_v_f32m8(attn + row * CHUNK_SIZE + col, vl);
+        auto dv = __riscv_vle32_v_f32m8(d + row * CHUNK_SIZE + col, vl);
+        if constexpr (has_beta) {
+          av = __riscv_vfmul_vf_f32m8(av, beta_val, vl);
+        }
+        auto value = __riscv_vfmul_vv_f32m8(av, dv, vl);
+        vllm::riscv::gdn::store_bf16(dst + col, value, vl);
+        if (valid < kLanes) {
+          const int rem_start = col + valid;
+          const int rem_end = std::min(col + kLanes, CHUNK_SIZE);
+          if (rem_start < rem_end) {
+            gdn_rvv::store_bf16_zero(
+                dst + rem_start, static_cast<size_t>(rem_end - rem_start));
+          }
+        }
+      }
+    }
   }
 };
 #endif
@@ -555,7 +659,35 @@ struct solve_tril_kernel {
   }
 };
 
-#if defined(CPU_CAPABILITY_AVX512)
+#if defined(__riscv_v)
+template <int CHUNK_SIZE>
+struct solve_tril_kernel<at::BFloat16, CHUNK_SIZE> {
+  static inline void apply(at::BFloat16* __restrict__ attn2, int size) {
+    for (int i = 1; i < size; ++i) {
+      auto* row = attn2 + i * CHUNK_SIZE;
+      for (int col = 0; col < i;) {
+        const size_t vl = __riscv_vsetvl_e32m8(i - col);
+        auto* dst = reinterpret_cast<uint16_t*>(row + col);
+        auto sum = vllm::riscv::gdn::load_bf16(dst, vl);
+        // Higher columns only depend on coefficients to their right, so
+        // finishing this vector cannot overwrite a later coefficient.
+        for (int k = col + 1; k < i; ++k) {
+          const size_t active = std::min<size_t>(k - col, vl);
+          const auto* src = reinterpret_cast<const uint16_t*>(attn2 + k * CHUNK_SIZE + col);
+          const auto previous = vllm::riscv::gdn::load_bf16(src, active);
+          sum = __riscv_vfmacc_vf_f32m8_tu(sum, static_cast<float>(row[k]), previous, active);
+        }
+        vllm::riscv::gdn::store_bf16(dst, sum, vl);
+        col += vl;
+      }
+    }
+    for (int i = 0; i < size; ++i) {
+      auto& diagonal = attn2[i * CHUNK_SIZE + i];
+      diagonal = at::BFloat16(static_cast<float>(diagonal) + 1.f);
+    }
+  }
+};
+#elif defined(CPU_CAPABILITY_AVX512)
 template <int CHUNK_SIZE>
 struct solve_tril_kernel<at::BFloat16, CHUNK_SIZE> {
   static inline void apply(at::BFloat16* __restrict__ attn2, int size) {
@@ -714,6 +846,44 @@ struct apply_beta_kernel<at::BFloat16, CHUNK_SIZE, D, has_beta, has_g> {
 };
 #endif
 
+
+#if defined(__riscv_v)
+template <int CHUNK_SIZE, int D, bool has_beta, bool has_g>
+struct apply_beta_kernel<at::BFloat16, CHUNK_SIZE, D, has_beta, has_g> {
+  static inline void apply(
+      at::BFloat16* __restrict__ out,
+      const at::BFloat16* __restrict__ input,
+      const at::BFloat16* __restrict__ beta,
+      const float* __restrict__ g,
+      int size,
+      int ld_src,
+      int ld_dst,
+      int b_stride) {
+    auto* dst_base = reinterpret_cast<uint16_t*>(out);
+    const auto* src_base = reinterpret_cast<const uint16_t*>(input);
+    const auto* beta_bits = reinterpret_cast<const uint16_t*>(beta);
+    for (int i = 0; i < size; ++i) {
+      float scale = 1.f;
+      if constexpr (has_beta) {
+        scale *= gdn_rvv::bf16_to_f32_scalar(beta_bits[static_cast<size_t>(i) * b_stride]);
+      }
+      if constexpr (has_g) {
+        scale *= std::exp(g[i]);
+      }
+      const uint16_t* src = src_base + static_cast<size_t>(i) * ld_src;
+      uint16_t* dst = dst_base + static_cast<size_t>(i) * ld_dst;
+      for (int d = 0; d < D; d += 32) {
+        const size_t vl = __riscv_vsetvl_e32m8(
+            static_cast<size_t>(std::min(32, D - d)));
+        auto x = vllm::riscv::gdn::load_bf16(src + d, vl);
+        x = __riscv_vfmul_vf_f32m8(x, scale, vl);
+        vllm::riscv::gdn::store_bf16(dst + d, x, vl);
+      }
+    }
+  }
+};
+#endif
+
 template <typename scalar_t, int D>
 struct update_kernel {
   static inline void
@@ -755,6 +925,31 @@ struct update_kernel<at::BFloat16, D> {
           _mm512_storeu_si512(out + i * ld_dst + col * 16, a16);
         }
       });
+    }
+  }
+};
+#endif
+
+
+#if defined(__riscv_v)
+template <int D>
+struct update_kernel<at::BFloat16, D> {
+  static inline void apply(
+      at::BFloat16* __restrict__ out,
+      const float* __restrict__ input,
+      int size,
+      int ld_src,
+      int ld_dst) {
+    auto* dst_base = reinterpret_cast<uint16_t*>(out);
+    for (int i = 0; i < size; ++i) {
+      const float* src = input + static_cast<size_t>(i) * ld_src;
+      uint16_t* dst = dst_base + static_cast<size_t>(i) * ld_dst;
+      for (int d = 0; d < D; d += 32) {
+        const size_t vl = __riscv_vsetvl_e32m8(
+            static_cast<size_t>(std::min(32, D - d)));
+        auto x = __riscv_vle32_v_f32m8(src + d, vl);
+        vllm::riscv::gdn::store_bf16(dst + d, x, vl);
+      }
     }
   }
 };
@@ -847,6 +1042,44 @@ struct update_value_kernel<at::BFloat16, D> {
           _mm512_storeu_si512(v_prime2 + i * D + col * 16, v16);
         }
       });
+    }
+  }
+};
+#endif
+
+
+#if defined(__riscv_v)
+template <int D>
+struct update_value_kernel<at::BFloat16, D> {
+  static inline void apply(
+      at::BFloat16* __restrict__ v_prime2,
+      const at::BFloat16* __restrict__ v,
+      const float* __restrict__ v_prime,
+      int size,
+      int padded_size,
+      int v_strideT) {
+    auto* dst_base = reinterpret_cast<uint16_t*>(v_prime2);
+    const auto* src_base = reinterpret_cast<const uint16_t*>(v);
+    for (int i = 0; i < size; ++i) {
+      const uint16_t* src = src_base + static_cast<size_t>(i) * v_strideT;
+      const float* vp = v_prime + static_cast<size_t>(i) * D;
+      uint16_t* dst = dst_base + static_cast<size_t>(i) * D;
+      for (int d = 0; d < D; d += 32) {
+        const size_t vl = __riscv_vsetvl_e32m8(
+            static_cast<size_t>(std::min(32, D - d)));
+        auto vv = vllm::riscv::gdn::load_bf16(src + d, vl);
+        auto pv = __riscv_vle32_v_f32m8(vp + d, vl);
+        auto value = __riscv_vfsub_vv_f32m8(vv, pv, vl);
+        vllm::riscv::gdn::store_bf16(dst + d, value, vl);
+      }
+    }
+    for (int i = size; i < padded_size; ++i) {
+      uint16_t* dst = dst_base + static_cast<size_t>(i) * D;
+      for (int d = 0; d < D; d += 32) {
+        const size_t vl = __riscv_vsetvl_e32m8(
+            static_cast<size_t>(std::min(32, D - d)));
+        gdn_rvv::store_bf16_zero(dst + d, vl);
+      }
     }
   }
 };
@@ -957,6 +1190,43 @@ struct update_key_kernel<at::BFloat16, CHUNK_SIZE, D> {
 #endif
 
 
+
+#if defined(__riscv_v)
+template <int CHUNK_SIZE, int D>
+struct update_key_kernel<at::BFloat16, CHUNK_SIZE, D> {
+  static inline void apply(
+      at::BFloat16* __restrict__ k_updated,
+      const at::BFloat16* __restrict__ k,
+      const float* __restrict__ g,
+      int size,
+      int k_strideT) {
+    auto* dst = reinterpret_cast<uint16_t*>(k_updated);
+    const auto* src_base = reinterpret_cast<const uint16_t*>(k);
+    const ptrdiff_t stride =
+        static_cast<ptrdiff_t>(CHUNK_SIZE) * sizeof(uint16_t);
+    const float g_last = g[size - 1];
+    for (int t = 0; t < size; ++t) {
+      const float scale = std::exp(g_last - g[t]);
+      const uint16_t* src = src_base + static_cast<size_t>(t) * k_strideT;
+      for (int d = 0; d < D; d += 32) {
+        const size_t vl = __riscv_vsetvl_e32m8(
+            static_cast<size_t>(std::min(32, D - d)));
+        auto x = vllm::riscv::gdn::load_bf16(src + d, vl);
+        x = __riscv_vfmul_vf_f32m8(x, scale, vl);
+        gdn_rvv::store_bf16_strided(dst + d * CHUNK_SIZE + t, stride, x, vl);
+      }
+    }
+    for (int t = size; t < CHUNK_SIZE; ++t) {
+      for (int d = 0; d < D; d += 32) {
+        const size_t vl = __riscv_vsetvl_e32m8(
+            static_cast<size_t>(std::min(32, D - d)));
+        gdn_rvv::store_bf16_zero_strided(dst + d * CHUNK_SIZE + t, stride, vl);
+      }
+    }
+  }
+};
+#endif
+
 // template head_dim here to reduce extra read
 //   * normal approach: read inputs 2 times:
 //     - reduce: 1R
@@ -1044,6 +1314,28 @@ void chunk_local_cumsum_kernel_impl(
   DECL_BUF(type, name, size_expr);           \
   fill_stub<type, (size_expr)>(name, 0.f)
 
+inline void prefault_gdn_buffer(at::Tensor& buffer, int64_t tokens) {
+#if defined(__linux__) && defined(__riscv_v)
+  if (tokens < 256 || buffer.nbytes() < 1024 * 1024) {
+    return;
+  }
+  // Head-parallel kernels write different parts of the same output page.
+  // Give each page a single first writer before those kernels run.
+  static const size_t page_size = getpagesize();
+  auto* data = static_cast<volatile unsigned char*>(buffer.mutable_data_ptr());
+  const size_t offset = reinterpret_cast<uintptr_t>(data) % page_size;
+  const int64_t pages = (buffer.nbytes() + offset + page_size - 1) / page_size;
+  at::parallel_for(0, pages, 8, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      data[i == 0 ? 0 : i * page_size - offset] = 0;
+    }
+  });
+#else
+  (void)buffer;
+  (void)tokens;
+#endif
+}
+
 // w : [B, T, Hv, D]
 // u : [B, T, Hv, Dv]
 // d : [B, NT, Hv, C, C]
@@ -1119,7 +1411,7 @@ void chunk_gated_delta_rule_fwd_intra_kernel_impl(
       for (int64_t hv = h * HG; hv < h * HG + HG; ++hv) {
         const float* __restrict__ g_ptr = g + nt * (Hv * CHUNK_SIZE) + hv * CHUNK_SIZE;
         float* __restrict__ d_ptr = d + nt * (Hv * CHUNK_SIZE * CHUNK_SIZE) + hv * (CHUNK_SIZE * CHUNK_SIZE);
-        decay_mask_kernel<float, CHUNK_SIZE>::apply(d_ptr, g_ptr);
+        decay_mask_kernel<float, CHUNK_SIZE>::apply(d_ptr, g_ptr, mb_size);
       }
 
       // step 2: attn = key @ key^T
@@ -1649,6 +1941,384 @@ inline at::vec::Vectorized<float> softplus(const at::vec::Vectorized<float>& x, 
   return Vec::blendv(Vec::blendv(log1pex, expx, mask_lo), x, mask_hi);
 }
 
+template <typename scalar_t>
+inline std::pair<float, float> decode_qk_scale(
+    const scalar_t* q, const scalar_t* k, int64_t dim) {
+  using Vec = at::vec::Vectorized<float>;
+  constexpr int64_t lanes = at::vec::Vectorized<scalar_t>::size();
+  float sum_q = 0.0f, sum_k = 0.0f;
+  Vec q_vec(0.0f), k_vec(0.0f);
+  int64_t d = 0;
+#pragma GCC unroll 4
+  for (; d <= dim - lanes; d += lanes) {
+    auto [q_lo, q_hi] = load_float_vec2(q + d);
+    q_vec += q_lo * q_lo;
+    q_vec += q_hi * q_hi;
+    auto [k_lo, k_hi] = load_float_vec2(k + d);
+    k_vec += k_lo * k_lo;
+    k_vec += k_hi * k_hi;
+  }
+  for (; d < dim; ++d) {
+    const float q_val = static_cast<float>(q[d]);
+    const float k_val = static_cast<float>(k[d]);
+    sum_q += q_val * q_val;
+    sum_k += k_val * k_val;
+  }
+  sum_q += vec_reduce_sum(q_vec);
+  sum_k += vec_reduce_sum(k_vec);
+  return {1.0f / std::sqrt(sum_q + 1e-5f),
+          1.0f / std::sqrt(sum_k + 1e-5f)};
+}
+
+#if defined(__riscv_v)
+inline bool rvv_gdn_decode_enabled() {
+  // Read per call so the baseline and candidate can run in the same process.
+  const char* value = std::getenv("VLLM_RVV_GDN_DECODE");
+  return value && std::atoi(value) != 0;
+}
+
+struct RvvGdnQueryKey {
+  float q[vllm::riscv::gdn::kHeadDim];
+  float k[vllm::riscv::gdn::kHeadDim];
+};
+
+inline void rvv_gdn_normalize(const at::BFloat16* q, const at::BFloat16* k,
+                              RvvGdnQueryKey& normalized) {
+  constexpr int dim = vllm::riscv::gdn::kHeadDim;
+  const auto [q_scale, k_scale] = decode_qk_scale(q, k, dim);
+  for (int d = 0; d < dim; ++d) {
+    normalized.q[d] = static_cast<float>(q[d]) * q_scale;
+    normalized.k[d] = static_cast<float>(k[d]) * k_scale;
+  }
+}
+
+inline void rvv_gdn_update_head(const RvvGdnQueryKey& normalized,
+                                const at::BFloat16* v, float a, at::BFloat16 b,
+                                float log, float bias, double softplus_threshold,
+                                float* state, at::BFloat16* out) {
+  using namespace vllm::riscv::gdn;
+  const float g = -std::exp(log) * softplus(a + bias, softplus_threshold);
+  // Keep the BF16 overload and rounding used by the original Decode path.
+  const float beta = 1 / (1 + std::exp(-b));
+  const float scale = 1 / std::sqrt(kHeadDim);
+  update_head(normalized.q, normalized.k, reinterpret_cast<const uint16_t*>(v),
+              std::exp(g), beta, scale, state, reinterpret_cast<uint16_t*>(out));
+}
+
+void rvv_gdn_decode(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    const at::Tensor& a, const at::Tensor& b, const at::Tensor& A_log,
+    const at::Tensor& dt_bias, float* state, at::BFloat16* out,
+    int64_t num_heads, int64_t v_heads, double softplus_threshold) {
+  using namespace vllm::riscv::gdn;
+  using bf16 = at::BFloat16;
+  const auto* q_data = q.const_data_ptr<bf16>();
+  const auto* k_data = k.const_data_ptr<bf16>();
+  const auto* v_data = v.const_data_ptr<bf16>();
+  const auto* a_data = a.const_data_ptr<bf16>();
+  const auto* b_data = b.const_data_ptr<bf16>();
+  const auto* bias_data = dt_bias.const_data_ptr<bf16>();
+  const auto* log_f32 = A_log.scalar_type() == at::kFloat
+      ? A_log.const_data_ptr<float>() : nullptr;
+  const auto* log_bf16 = log_f32 ? nullptr : A_log.const_data_ptr<bf16>();
+  const int64_t group_size = v_heads / num_heads;
+  const int64_t q_stride = q.stride(2);
+  const int64_t k_stride = k.stride(2);
+  const int64_t v_stride = v.stride(2);
+  // Normalize once per value head in the same parallel region as its update.
+  // Sharing the scales across grouped heads would require a separate barrier.
+  at::parallel_for(0, v_heads, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t h = begin; h < end; ++h) {
+      const int64_t group = h / group_size;
+      const auto* q_head = q_data + group * q_stride;
+      const auto* k_head = k_data + group * k_stride;
+      RvvGdnQueryKey normalized;
+      rvv_gdn_normalize(q_head, k_head, normalized);
+      const float log = log_f32 ? log_f32[h] : static_cast<float>(log_bf16[h]);
+      rvv_gdn_update_head(normalized, v_data + h * v_stride, a_data[h], b_data[h],
+                          log, bias_data[h], softplus_threshold,
+                          state + h * kHeadDim * kHeadDim, out + h * kHeadDim);
+    }
+  });
+}
+
+struct RvvGdnInputProjection {
+  const at::Tensor& hidden;
+  const at::Tensor& qkvz_weight;
+  const at::Tensor& ba_weight;
+};
+
+bool try_rvv_gdn_single_decode(
+    const at::Tensor& mixed_qkv, const at::Tensor& a, const at::Tensor& b,
+    const at::Tensor& conv_weight, at::Tensor& conv_state, at::Tensor& ssm_state,
+    const at::Tensor& slots, const at::Tensor& starts, const at::Tensor& A_log,
+    const at::Tensor& dt_bias, at::Tensor& out,
+    const std::optional<at::Tensor>& z,
+    const std::optional<at::Tensor>& norm_weight, double epsilon,
+    int64_t activation, const at::Tensor* projection_weight = nullptr,
+    const RvvGdnInputProjection* input_projection = nullptr) {
+  using bf16 = at::BFloat16;
+  using vllm::riscv::kPackTile;
+  using vllm::riscv::gdn::kHeadDim;
+  constexpr int64_t kKeyHeads = 16;
+  constexpr int64_t kValueHeads = 32;
+  constexpr int64_t kValueDim = kValueHeads * kHeadDim;
+  constexpr int64_t kOutputDim = 2048;
+  constexpr int64_t kQ = kKeyHeads * kHeadDim;
+  constexpr int64_t kQkv = 2 * kQ + kValueHeads * kHeadDim;
+  constexpr int64_t kQkvz = kQkv + kValueDim;
+  constexpr int64_t kStateSize = kValueHeads * kHeadDim * kHeadDim;
+  const auto dense = [](const at::Tensor& t, at::IntArrayRef shape,
+                        at::ScalarType dtype) {
+    return t.is_cpu() && t.is_contiguous() && t.scalar_type() == dtype &&
+           t.sizes() == shape;
+  };
+  if (!rvv_gdn_decode_enabled() || at::get_num_threads() != kValueHeads ||
+      at::in_parallel_region() ||
+      !dense(conv_weight, {kQkv / kPackTile, 4, kPackTile}, at::kBFloat16) ||
+      !dense(dt_bias, {kValueHeads}, at::kBFloat16) ||
+      !(dense(A_log, {kValueHeads}, at::kFloat) ||
+        dense(A_log, {kValueHeads}, at::kBFloat16)) ||
+      !dense(slots, {1}, at::kInt) || !dense(starts, {2}, at::kInt)) {
+    return false;
+  }
+  if (input_projection) {
+#if defined(__riscv_zvfbfwma)
+    using vllm::riscv::gdn::kInputHidden;
+    if (!projection_weight || z || !norm_weight ||
+        !dense(input_projection->hidden, {1, kInputHidden}, at::kBFloat16) ||
+        !dense(input_projection->qkvz_weight,
+               {kQkvz / kPackTile, kInputHidden, kPackTile}, at::kBFloat16) ||
+        !dense(input_projection->ba_weight, {1, kInputHidden, kPackTile},
+               at::kBFloat16)) {
+      return false;
+    }
+#else
+    return false;
+#endif
+  } else if (!dense(mixed_qkv, {1, kQkv}, at::kBFloat16) ||
+             !dense(a, {1, kValueHeads}, at::kBFloat16) ||
+             !dense(b, {1, kValueHeads}, at::kBFloat16)) {
+    return false;
+  }
+  if (projection_weight) {
+#if defined(__riscv_zvfbfwma)
+    if ((!z && !input_projection) || !vllm::riscv::outer_m1_enabled() ||
+        !dense(*projection_weight, {kOutputDim / kPackTile, kValueDim, kPackTile},
+               at::kBFloat16) ||
+        !dense(out, {1, kOutputDim}, at::kBFloat16)) {
+      return false;
+    }
+#else
+    return false;
+#endif
+  } else if (!dense(out, {1, kValueHeads, kHeadDim}, at::kBFloat16)) {
+    return false;
+  }
+  if ((z.has_value() || input_projection) != norm_weight.has_value() ||
+      (z && !dense(*z, {1, kValueHeads, kHeadDim}, at::kBFloat16)) ||
+      (norm_weight && (!dense(*norm_weight, {kHeadDim}, at::kBFloat16) ||
+                       (activation != 0 && activation != 1)))) {
+    return false;
+  }
+  if (!conv_state.is_cpu() || conv_state.scalar_type() != at::kBFloat16 ||
+      conv_state.dim() != 3 || conv_state.size(1) != kQkv || conv_state.size(2) != 3 ||
+      conv_state.stride(0) < 3 * kQkv ||
+      !((conv_state.stride(1) == 3 && conv_state.stride(2) == 1) ||
+        (conv_state.stride(1) == 1 && conv_state.stride(2) == kQkv)) ||
+      !ssm_state.is_cpu() || ssm_state.scalar_type() != at::kFloat ||
+      ssm_state.dim() != 4 ||
+      ssm_state.sizes().slice(1) != at::IntArrayRef({kValueHeads, kHeadDim, kHeadDim}) ||
+      ssm_state.stride(0) < kStateSize ||
+      ssm_state.strides().slice(1) != at::IntArrayRef({kHeadDim * kHeadDim, kHeadDim, 1})) {
+    return false;
+  }
+  const int64_t slot = slots.const_data_ptr<int32_t>()[0];
+  const auto* offsets = starts.const_data_ptr<int32_t>();
+  if (offsets[0] != 0 || offsets[1] != 1 || slot < 0 ||
+      slot >= conv_state.size(0) || slot >= ssm_state.size(0)) {
+    return false;
+  }
+
+  const auto bf16_bits = [](const at::Tensor& tensor) {
+    return reinterpret_cast<const uint16_t*>(tensor.const_data_ptr<bf16>());
+  };
+  alignas(64) bf16 qkvz[kQkvz];
+  alignas(64) bf16 ba[2 * kValueHeads];
+  const auto* x = input_projection ? reinterpret_cast<const uint16_t*>(qkvz)
+                                   : bf16_bits(mixed_qkv);
+  const int64_t x_stride = input_projection ? kQkvz : mixed_qkv.stride(0);
+  const auto* weights = bf16_bits(conv_weight);
+  auto* conv = reinterpret_cast<uint16_t*>(conv_state.mutable_data_ptr<bf16>()) +
+               slot * conv_state.stride(0);
+  auto* state = ssm_state.mutable_data_ptr<float>() + slot * ssm_state.stride(0);
+  const auto* a_data = input_projection ? ba + kValueHeads : a.const_data_ptr<bf16>();
+  const auto* b_data = input_projection ? ba : b.const_data_ptr<bf16>();
+  const auto* bias = dt_bias.const_data_ptr<bf16>();
+  const auto* log_f32 = A_log.scalar_type() == at::kFloat
+      ? A_log.const_data_ptr<float>() : nullptr;
+  const auto* log_bf16 = log_f32 ? nullptr : A_log.const_data_ptr<bf16>();
+  auto* output = out.mutable_data_ptr<bf16>();
+  alignas(64) bf16 normed[kValueDim];
+  auto* core_output = projection_weight ? normed : output;
+#if defined(__riscv_zvfbfwma)
+  const auto* projection = projection_weight ? bf16_bits(*projection_weight) : nullptr;
+  const auto* hidden = input_projection ? bf16_bits(input_projection->hidden) : nullptr;
+  const auto* qkvz_weight = input_projection
+      ? bf16_bits(input_projection->qkvz_weight) : nullptr;
+  const auto* ba_weight = input_projection ? bf16_bits(input_projection->ba_weight) : nullptr;
+#endif
+  const auto* gates = input_projection ? qkvz + kQkv
+                                        : (z ? z->const_data_ptr<bf16>() : nullptr);
+  const auto* norm = norm_weight ? norm_weight->const_data_ptr<bf16>() : nullptr;
+  const float eps = static_cast<float>(epsilon);
+  const int64_t sd = conv_state.stride(1);
+  const int64_t st = conv_state.stride(2);
+  const auto* decode_table = std::fegetround() == FE_TONEAREST
+      ? vllm::riscv::sigmoid_lut::table().data() : nullptr;
+
+  alignas(64) bf16 conv_qkv[kQkv];
+  auto* conv_output = reinterpret_cast<uint16_t*>(conv_qkv);
+  RvvGdnQueryKey normalized[kKeyHeads];
+#pragma omp parallel
+  {
+    const float* table = decode_table && std::fegetround() == FE_TONEAREST
+        ? decode_table : nullptr;
+    const auto convolve = [&](int64_t first, int64_t last) {
+      for (int64_t d = first; d < last; d += kPackTile) {
+        vllm::riscv::conv4::run<false>(
+            x, x_stride, weights, conv, sd, st, true, conv_output,
+            kQkv, 1, d, d + kPackTile, nullptr, 0, 1, table);
+      }
+    };
+#pragma omp for schedule(static)
+    for (int64_t worker = 0; worker < kValueHeads; ++worker) {
+#if defined(__riscv_zvfbfwma)
+      if (hidden) {
+        vllm::riscv::gdn::project_input_worker<true>(
+            hidden, qkvz_weight, ba_weight, worker,
+            reinterpret_cast<uint16_t*>(qkvz), reinterpret_cast<uint16_t*>(ba));
+      }
+#endif
+      if (worker < kKeyHeads) {
+        const int64_t first = worker * kHeadDim;
+        convolve(first, first + kHeadDim);
+        convolve(kQ + first, kQ + first + kHeadDim);
+        rvv_gdn_normalize(conv_qkv + first, conv_qkv + kQ + first,
+                          normalized[worker]);
+      } else {
+        const int64_t first = 2 * kQ + (worker - kKeyHeads) * 2 * kHeadDim;
+        convolve(first, first + 2 * kHeadDim);
+      }
+    }
+#pragma omp for schedule(static)
+    for (int64_t h = 0; h < kValueHeads; ++h) {
+      const float log = log_f32 ? log_f32[h] : static_cast<float>(log_bf16[h]);
+      bf16 recurrent[kHeadDim];
+      auto* head_out = core_output + h * kHeadDim;
+      rvv_gdn_update_head(normalized[h / 2], conv_qkv + 2 * kQ + h * kHeadDim,
+                          a_data[h], b_data[h], log, bias[h], 20.0,
+                          state + h * kHeadDim * kHeadDim,
+                          gates ? recurrent : head_out);
+      if (gates) {
+        const auto* gate = gates + h * kHeadDim;
+        if (activation == 1) {
+          vllm::cpu::rms_norm_gated_row<bf16, 1>(
+              head_out, recurrent, gate, norm, eps, kHeadDim, true, true);
+        } else {
+          vllm::cpu::rms_norm_gated_row<bf16, 0>(
+              head_out, recurrent, gate, norm, eps, kHeadDim, true, true);
+        }
+      }
+    }
+#if defined(__riscv_zvfbfwma)
+    if (projection) {
+      // The recurrence loop's barrier publishes all normalized heads to GEMV.
+#pragma omp for schedule(static) nowait
+      for (int64_t col = 0; col < kOutputDim; col += kPackTile) {
+        alignas(64) float scratch[kPackTile];
+        vllm::riscv::packed_outer_columns(
+            reinterpret_cast<const uint16_t*>(normed), projection, kValueDim,
+            col, kPackTile, {}, scratch, reinterpret_cast<uint16_t*>(output));
+      }
+    }
+#endif
+  }
+  return true;
+}
+
+bool rvv_gdn_single_decode(
+    const at::Tensor& qkv, const at::Tensor& a, const at::Tensor& b,
+    const at::Tensor& conv_weight, at::Tensor& conv_state, at::Tensor& ssm_state,
+    const at::Tensor& slots, const at::Tensor& starts, const at::Tensor& A_log,
+    const at::Tensor& dt_bias, at::Tensor& out) {
+  return try_rvv_gdn_single_decode(qkv, a, b, conv_weight, conv_state, ssm_state,
+                                   slots, starts, A_log, dt_bias, out,
+                                   std::nullopt, std::nullopt, 0.0, 0);
+}
+
+bool rvv_gdn_single_decode_gated(
+    const at::Tensor& qkv, const at::Tensor& a, const at::Tensor& b,
+    const at::Tensor& conv_weight, at::Tensor& conv_state, at::Tensor& ssm_state,
+    const at::Tensor& slots, const at::Tensor& starts, const at::Tensor& A_log,
+    const at::Tensor& dt_bias, at::Tensor& out,
+    const std::optional<at::Tensor>& z, const std::optional<at::Tensor>& norm,
+    double epsilon, int64_t activation) {
+  return try_rvv_gdn_single_decode(qkv, a, b, conv_weight, conv_state, ssm_state,
+                                   slots, starts, A_log, dt_bias, out, z, norm,
+                                   epsilon, activation);
+}
+
+#if defined(__riscv_zvfbfwma)
+bool rvv_gdn_single_decode_projected(
+    const at::Tensor& qkv, const at::Tensor& a, const at::Tensor& b,
+    const at::Tensor& conv_weight, at::Tensor& conv_state, at::Tensor& ssm_state,
+    const at::Tensor& slots, const at::Tensor& starts, const at::Tensor& A_log,
+    const at::Tensor& dt_bias, at::Tensor& out,
+    const std::optional<at::Tensor>& z, const std::optional<at::Tensor>& norm,
+    double epsilon, int64_t activation, const at::Tensor& projection_weight) {
+  return try_rvv_gdn_single_decode(qkv, a, b, conv_weight, conv_state, ssm_state,
+                                   slots, starts, A_log, dt_bias, out, z, norm,
+                                   epsilon, activation, &projection_weight);
+}
+
+bool rvv_gdn_single_decode_layer(
+    const at::Tensor& hidden, const at::Tensor& qkvz_weight,
+    const at::Tensor& ba_weight, const at::Tensor& conv_weight,
+    at::Tensor& conv_state, at::Tensor& ssm_state, const at::Tensor& slots,
+    const at::Tensor& starts, const at::Tensor& A_log, const at::Tensor& dt_bias,
+    at::Tensor& out, const at::Tensor& norm, double epsilon, int64_t activation,
+    const at::Tensor& projection_weight) {
+  const RvvGdnInputProjection input{hidden, qkvz_weight, ba_weight};
+  return try_rvv_gdn_single_decode({}, {}, {}, conv_weight, conv_state, ssm_state,
+                                   slots, starts, A_log, dt_bias, out, std::nullopt,
+                                   norm, epsilon, activation, &projection_weight,
+                                   &input);
+}
+
+std::optional<at::Tensor> try_rvv_gdn_decode_layer(
+    const at::Tensor& hidden, const at::Tensor& qkvz_weight,
+    const at::Tensor& ba_weight, const at::Tensor& conv_weight,
+    const at::Tensor& conv_cache, at::Tensor& ssm_state, const at::Tensor& slots,
+    const at::Tensor& starts, const at::Tensor& A_log, const at::Tensor& dt_bias,
+    const at::Tensor& norm, double epsilon, int64_t activation,
+    const at::Tensor& projection_weight, bool conv_dim_first) {
+  if (conv_cache.dim() != 3 || hidden.sizes() != at::IntArrayRef({1, 2048})) {
+    return std::nullopt;
+  }
+  auto conv_state = conv_dim_first ? conv_cache : conv_cache.transpose(-1, -2);
+  auto out = at::empty_like(hidden);
+  if (!rvv_gdn_single_decode_layer(hidden, qkvz_weight, ba_weight, conv_weight,
+                                  conv_state, ssm_state, slots, starts, A_log,
+                                  dt_bias, out, norm, epsilon, activation,
+                                  projection_weight)) {
+    return std::nullopt;
+  }
+  return out;
+}
+#endif
+#endif
+
 template <typename scalar_t, typename param_t, typename state_t>
 void fused_sigmoid_gating_delta_rule_update_kernel_impl(
     const scalar_t* __restrict__ q_ptr,
@@ -1689,41 +2359,18 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
   double scale = 1 / std::sqrt(head_dim);
   fVec scale_vec = fVec(scale);
   if (use_qk_l2norm_in_kernel) {
-    float eps = 1e-5;
     at::parallel_for(0, batch_size * seq_len * num_heads, 0, [&](int64_t begin, int64_t end) {
       int64_t bi{0}, si{0}, ni{0};
       data_index_init(begin, bi, batch_size, si, seq_len, ni, num_heads);
       for (int64_t i = begin; i < end; ++i) {
-        float sum_q = float(0);
-        float sum_k = float(0);
-        fVec sum_q_fvec = fVec(float(0));
-        fVec sum_k_fvec = fVec(float(0));
-        int64_t q_offset = bi * q_strideB + si * q_strideS + ni * q_strideH;
-        int64_t k_offset = bi * k_strideB + si * k_strideS + ni * k_strideH;
-        int64_t q_scale_offset = bi * seq_len * num_heads + si * num_heads + ni;
-        int64_t k_scale_offset = q_scale_offset + batch_size * seq_len * num_heads;
-        int64_t d;
-#pragma GCC unroll 4
-        for (d = 0; d <= head_dim - VecSize; d += VecSize) {
-          auto [q_fvec0, q_fvec1] = load_float_vec2(q_ptr + q_offset + d);
-          sum_q_fvec += q_fvec0 * q_fvec0;
-          sum_q_fvec += q_fvec1 * q_fvec1;
-          auto [k_fvec0, k_fvec1] = load_float_vec2(k_ptr + k_offset + d);
-          sum_k_fvec += k_fvec0 * k_fvec0;
-          sum_k_fvec += k_fvec1 * k_fvec1;
-        }
-#pragma GCC unroll 4
-        for (; d < head_dim; ++d) {
-          float q_val = static_cast<float>(q_ptr[q_offset + d]);
-          sum_q += q_val * q_val;
-          float k_val = static_cast<float>(k_ptr[k_offset + d]);
-          sum_k += k_val * k_val;
-        }
-
-        sum_q += vec_reduce_sum(sum_q_fvec);
-        sum_k += vec_reduce_sum(sum_k_fvec);
-        qk_scale_buf[q_scale_offset] = float(1) / std::sqrt(sum_q + eps);
-        qk_scale_buf[k_scale_offset] = float(1) / std::sqrt(sum_k + eps);
+        const int64_t q_offset = bi * q_strideB + si * q_strideS + ni * q_strideH;
+        const int64_t k_offset = bi * k_strideB + si * k_strideS + ni * k_strideH;
+        const int64_t q_scale_offset = bi * seq_len * num_heads + si * num_heads + ni;
+        const int64_t k_scale_offset = q_scale_offset + batch_size * seq_len * num_heads;
+        const auto [q_scale, k_scale] =
+            decode_qk_scale(q_ptr + q_offset, k_ptr + k_offset, head_dim);
+        qk_scale_buf[q_scale_offset] = q_scale;
+        qk_scale_buf[k_scale_offset] = k_scale;
 
         data_index_step(bi, batch_size, si, seq_len, ni, num_heads);
       }
@@ -1995,85 +2642,47 @@ void fused_sigmoid_gating_delta_rule_update_spec_kernel_impl(
   });
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename param_t>
 void fused_gdn_gating_kernel_impl(
-    float* __restrict__ A_log,
+    const param_t* __restrict__ A_log,
     const scalar_t* __restrict__ a,
     const scalar_t* __restrict__ b,
     const scalar_t* __restrict__ dt_bias,
     float* __restrict__ out,
     scalar_t* __restrict__ beta,
     int64_t batch,
-    int64_t num_heads) {
+    int64_t num_heads,
+    int64_t a_stride,
+    int64_t b_stride) {
   using bVec = at::vec::Vectorized<scalar_t>;
   using fVec = at::vec::Vectorized<float>;
   constexpr int vec_size = bVec::size();
   constexpr int fvec_size = fVec::size();
   const fVec neg_one(-1.0f);
   at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
-    for (int64_t i = begin; i < end; ++i) {
-      int64_t j = 0;
-      for (; j < num_heads - (num_heads % vec_size); j += vec_size) {
-        auto [A_log_vec0, A_log_vec1] = load_float_vec2(A_log + j);
-        auto [dt_bias_vec0, dt_bias_vec1] = load_float_vec2(dt_bias + j);
-        auto [a0, a1] = load_float_vec2(a + i * num_heads + j);
-        auto [b0, b1] = load_float_vec2(b + i * num_heads + j);
-
-        fVec g0 = neg_one * A_log_vec0.exp_u20() * softplus(a0 + dt_bias_vec0);
-        fVec g1 = neg_one * A_log_vec1.exp_u20() * softplus(a1 + dt_bias_vec1);
-        fVec beta0 = fast_sigmoid(b0);
-        fVec beta1 = fast_sigmoid(b1);
-
-        g0.store(out + i * num_heads + j);
-        g1.store(out + i * num_heads + j + fvec_size);
-        bVec beta_vec = at::vec::convert_from_float<scalar_t>(beta0, beta1);
-        beta_vec.store(beta + i * num_heads + j);
-      }
-      for (; j < num_heads; ++j) {
-        out[i * num_heads + j] = -std::exp(A_log[j]) * softplus(float(a[i * num_heads + j]) + float(dt_bias[j]));
-        beta[i * num_heads + j] = 1 / (1 + std::exp(-b[i * num_heads + j]));
+    int64_t j = 0;
+    for (; j + vec_size <= num_heads; j += vec_size) {
+      const auto [a_log0, a_log1] = load_float_vec2(A_log + j);
+      const auto [bias0, bias1] = load_float_vec2(dt_bias + j);
+      const fVec decay0 = neg_one * a_log0.exp_u20();
+      const fVec decay1 = neg_one * a_log1.exp_u20();
+      for (int64_t i = begin; i < end; ++i) {
+        const int64_t offset = i * num_heads + j;
+        const auto [a0, a1] = load_float_vec2(a + i * a_stride + j);
+        const auto [b0, b1] = load_float_vec2(b + i * b_stride + j);
+        (decay0 * softplus(a0 + bias0)).store(out + offset);
+        (decay1 * softplus(a1 + bias1)).store(out + offset + fvec_size);
+        at::vec::convert_from_float<scalar_t>(fast_sigmoid(b0), fast_sigmoid(b1))
+            .store(beta + offset);
       }
     }
-  });
-}
-
-template <typename scalar_t>
-void fused_gdn_gating_kernel_impl(
-    scalar_t* __restrict__ A_log,
-    const scalar_t* __restrict__ a,
-    const scalar_t* __restrict__ b,
-    const scalar_t* __restrict__ dt_bias,
-    float* __restrict__ out,
-    scalar_t* __restrict__ beta,
-    int64_t batch,
-    int64_t num_heads) {
-  using bVec = at::vec::Vectorized<scalar_t>;
-  using fVec = at::vec::Vectorized<float>;
-  constexpr int vec_size = bVec::size();
-  constexpr int fvec_size = fVec::size();
-  const fVec neg_one(-1.0f);
-  at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
-    for (int64_t i = begin; i < end; ++i) {
-      int64_t j = 0;
-      for (; j < num_heads - (num_heads % vec_size); j += vec_size) {
-        auto [A_log_vec0, A_log_vec1] = load_float_vec2(A_log + j);
-        auto [dt_bias_vec0, dt_bias_vec1] = load_float_vec2(dt_bias + j);
-        auto [a0, a1] = load_float_vec2(a + i * num_heads + j);
-        auto [b0, b1] = load_float_vec2(b + i * num_heads + j);
-
-        fVec g0 = neg_one * A_log_vec0.exp_u20() * softplus(a0 + dt_bias_vec0);
-        fVec g1 = neg_one * A_log_vec1.exp_u20() * softplus(a1 + dt_bias_vec1);
-        fVec beta0 = fast_sigmoid(b0);
-        fVec beta1 = fast_sigmoid(b1);
-
-        g0.store(out + i * num_heads + j);
-        g1.store(out + i * num_heads + j + fvec_size);
-        bVec beta_vec = at::vec::convert_from_float<scalar_t>(beta0, beta1);
-        beta_vec.store(beta + i * num_heads + j);
-      }
-      for (; j < num_heads; ++j) {
-        out[i * num_heads + j] = -std::exp(float(A_log[j])) * softplus(float(a[i * num_heads + j]) + float(dt_bias[j]));
-        beta[i * num_heads + j] = 1 / (1 + std::exp(-b[i * num_heads + j]));
+    for (; j < num_heads; ++j) {
+      const float decay = -std::exp(float(A_log[j]));
+      const float bias = float(dt_bias[j]);
+      for (int64_t i = begin; i < end; ++i) {
+        const int64_t offset = i * num_heads + j;
+        out[offset] = decay * softplus(float(a[i * a_stride + j]) + bias);
+        beta[offset] = 1 / (1 + std::exp(-b[i * b_stride + j]));
       }
     }
   });
@@ -2083,23 +2692,37 @@ void fused_gdn_gating_kernel_impl(
 
 template <int CHUNK_SIZE>
 std::tuple<at::Tensor, at::Tensor> prepare_chunk_indices(const at::Tensor& cu_seqlens) {
-  int64_t num_seqs = cu_seqlens.size(0) - 1;
+  struct ChunkPlan {
+    std::vector<int32_t> sequence_offsets;
+    at::Tensor indices;
+    at::Tensor offsets;
+  };
+
+  // The same token layout recurs across the GDN layers of a forward pass.
+  // Compare the offset contents because a caller may reuse the source tensor.
+  static thread_local ChunkPlan plan;
+  const int32_t* offsets_data = cu_seqlens.const_data_ptr<int32_t>();
+  const int64_t num_offsets = cu_seqlens.size(0);
+  if (std::equal(offsets_data, offsets_data + num_offsets,
+                 plan.sequence_offsets.begin(), plan.sequence_offsets.end())) {
+    return {plan.indices, plan.offsets};
+  }
+
+  const int64_t num_seqs = num_offsets - 1;
   at::Tensor chunk_offsets = at::empty({num_seqs + 1}, cu_seqlens.options());
-  // get number of chunks and chunk offsets
-  const int32_t* offsets_data = cu_seqlens.data_ptr<int32_t>();
+  auto* chunk_offsets_data = chunk_offsets.data_ptr<int32_t>();
   int32_t num_chunks = 0;
-  chunk_offsets[0] = 0;
+  chunk_offsets_data[0] = 0;
   for (int64_t row = 0; row < num_seqs; ++row) {
     num_chunks += div_up(offsets_data[row + 1] - offsets_data[row], CHUNK_SIZE);
-    chunk_offsets[row + 1] = num_chunks;
+    chunk_offsets_data[row + 1] = num_chunks;
   }
-  // get chunk indices
   at::Tensor chunk_indices = at::empty({num_chunks, 2}, cu_seqlens.options());
   int32_t* indices_data = chunk_indices.data_ptr<int32_t>();
 
   int64_t idx = 0;
   for (int32_t row = 0; row < num_seqs; ++row) {
-    int32_t num_chunks = div_up(offsets_data[row + 1] - offsets_data[row], CHUNK_SIZE);
+    const int32_t num_chunks = chunk_offsets_data[row + 1] - chunk_offsets_data[row];
 
     for (int32_t col = 0; col < num_chunks; ++col) {
       indices_data[idx * 2 + 0] = row;
@@ -2107,7 +2730,9 @@ std::tuple<at::Tensor, at::Tensor> prepare_chunk_indices(const at::Tensor& cu_se
       idx++;
     }
   }
-  return std::make_tuple(chunk_indices, chunk_offsets);
+  plan = {std::vector<int32_t>(offsets_data, offsets_data + num_offsets),
+          std::move(chunk_indices), std::move(chunk_offsets)};
+  return {plan.indices, plan.offsets};
 }
 
 #define DISPATCH_HEAD_DIM_CASE(launch_macro, hd) \
@@ -2145,8 +2770,8 @@ std::tuple<at::Tensor, at::Tensor> l2norm_fwd(const at::Tensor& query, const at:
   int64_t H = query.size(2);
   int64_t D = query.size(3);
 
-  at::Tensor query_norm = at::empty_like(query);
-  at::Tensor key_norm = at::empty_like(key);
+  at::Tensor query_norm = at::empty(query.sizes(), query.options());
+  at::Tensor key_norm = at::empty(key.sizes(), key.options());
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(
       query.scalar_type(), "l2norm_fwd", [&] { DISPATCH_HEAD_DIM(D, LAUNCH_L2NORM_KERNEL); });
@@ -2213,6 +2838,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_intra(
   at::Tensor w = at::empty({B, T, Hv, D}, k.options());                                 // BFloat16
   at::Tensor u = at::empty({B, T, Hv, Dv}, k.options());                                // BFloat16
   at::Tensor decay_mask = at::empty({B, NT, Hv, CHUNK_SIZE, CHUNK_SIZE}, g.options());  // Float
+  prefault_gdn_buffer(w, T);
+  prefault_gdn_buffer(u, T);
   AT_DISPATCH_REDUCED_FLOATING_TYPES(k.scalar_type(), "chunk_gated_delta_rule_fwd_intra", [&] {
     DISPATCH_HEAD_DIM(D, LAUNCH_CHUNK_GATED_DELTA_RULE_FWD_INTRA_KERNEL);
   });
@@ -2264,6 +2891,7 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_inter(
   const int64_t num_seqs = initial_state_indices.size(0);
 
   at::Tensor o = at::empty({B, T, Hv, Dv}, q.options());
+  prefault_gdn_buffer(o, T);
   AT_DISPATCH_REDUCED_FLOATING_TYPES(q.scalar_type(), "chunk_gated_delta_rule_fwd_inter", [&] {
     DISPATCH_HEAD_DIM(D, LAUNCH_CHUNK_GATED_DELTA_RULE_FWD_INTER_KERNEL);
   });
@@ -2283,6 +2911,22 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_inter(
 //   initial_state: [num_seqs, Hv, Dv, D] FP16, BF16, or FP32 persisted state
 //   cu_seqlens: [num_seqs + 1] INT32
 //
+
+namespace {
+inline double gdn_now_us() {
+  return std::chrono::duration<double, std::micro>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+inline bool gdn_timing_enabled() {
+  static const bool enabled = []() {
+    const char* value = std::getenv("VLLM_CPU_GDN_TIMING");
+    return value != nullptr && std::atoi(value) != 0;
+  }();
+  return enabled;
+}
+}  // namespace
+
 std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
     const at::Tensor& query,
     const at::Tensor& key,
@@ -2336,18 +2980,40 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
   CHECK_INPUT_SHAPE_DTYPE<false>(initial_state_indices, {num_seqs}, at::kInt);
 
   constexpr int CHUNK_SIZE = 64;
+  const bool timing = gdn_timing_enabled();
+  const double t_start = timing ? gdn_now_us() : 0.0;
+  double t_prepare = 0.0, t_l2 = 0.0, t_cumsum = 0.0, t_intra = 0.0;
 
   // prepare chunk indices
   auto [chunk_indices, chunk_offsets] = prepare_chunk_indices<CHUNK_SIZE>(cu_seqlens);
+  if (timing) {
+    const double t = gdn_now_us();
+    t_prepare = t - t_start;
+  }
 
   float scale = 1.0 / std::sqrt(D);
+  const double t_l2_start = timing ? gdn_now_us() : 0.0;
   auto [query_, key_] = use_qk_l2norm_in_kernel ? l2norm_fwd(query, key, eps) : std::make_tuple(query.mul(scale), key);
+  if (timing) {
+    const double t = gdn_now_us();
+    t_l2 = t - t_l2_start;
+  }
 
+  const double t_cs_start = timing ? gdn_now_us() : 0.0;
   auto g_ = chunk_local_cumsum<CHUNK_SIZE>(g, cu_seqlens, chunk_indices);
+  if (timing) {
+    const double t = gdn_now_us();
+    t_cumsum = t - t_cs_start;
+  }
 
   // fused kkt + solve_tril + recompute_w_u
+  const double t_intra_start = timing ? gdn_now_us() : 0.0;
   auto [w, u, decay_mask] =
       chunk_gated_delta_rule_fwd_intra<CHUNK_SIZE>(key_, value, g_, beta, cu_seqlens, chunk_indices);
+  if (timing) {
+    const double t = gdn_now_us();
+    t_intra = t - t_intra_start;
+  }
 
   // fused `chunk_gated_delta_rule_fwd_h` + `chunk_fwd_o`
   auto launch_inter = [local_query = query_,
@@ -2379,6 +3045,7 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
 
 
 
+  const double t_inter_start = timing ? gdn_now_us() : 0.0;
   auto output_and_state =
       initial_state.scalar_type() == at::kFloat
           ? launch_inter(float{})
@@ -2386,6 +3053,14 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
               ? launch_inter(at::BFloat16{})
               : launch_inter(at::Half{});
   auto [output, final_state] = output_and_state;
+  if (timing) {
+    const double t = gdn_now_us();
+    std::fprintf(stderr,
+                 "[GDN-T] T=%lld prep=%.1f l2=%.1f cumsum=%.1f intra=%.1f "
+                 "inter=%.1f total=%.1f us\n",
+                 (long long)T, t_prepare, t_l2, t_cumsum, t_intra,
+                 t - t_inter_start, t - t_start);
+  }
 
   return std::make_tuple(output, final_state);
 }
@@ -2470,6 +3145,26 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
   // IMPORTANT: To make the kernal compatible with vLLM KV cache layout 
   int64_t state_slot_stride = initial_state_source.stride(0);
   at::Tensor core_attn_out = at::empty({batch_size, seq_len, v_num_heads, v_head_dim}, q.options());
+#if defined(__riscv_v)
+  if (seq_len == 1 && batch_size == 1 && use_qk_l2norm_in_kernel &&
+      head_dim == vllm::riscv::gdn::kHeadDim &&
+      v_head_dim == vllm::riscv::gdn::kHeadDim &&
+      q.scalar_type() == at::kBFloat16 &&
+      initial_state_source.scalar_type() == at::kFloat &&
+      (A_log.scalar_type() == at::kFloat ||
+       A_log.scalar_type() == at::kBFloat16) &&
+      A_log.is_cpu() && A_log.is_contiguous() && rvv_gdn_decode_enabled()) {
+    const int64_t slot = initial_state_indices.const_data_ptr<int32_t>()[0];
+    TORCH_CHECK(slot >= 0 && slot < initial_state_source.size(0),
+                "Invalid GDN decode state slot");
+    rvv_gdn_decode(q, k, v, a, b, A_log, dt_bias,
+                   initial_state_source.mutable_data_ptr<float>() +
+                       slot * state_slot_stride,
+                   core_attn_out.mutable_data_ptr<at::BFloat16>(),
+                   num_heads, v_num_heads, softplus_threshold);
+    return core_attn_out;
+  }
+#endif
   at::Tensor qk_scale_buf = at::empty({2 * batch_size, seq_len, num_heads}, at::kFloat);
 
   auto launch = [&](auto state_tag) {
@@ -2694,7 +3389,8 @@ fused_gdn_gating_cpu(const at::Tensor& A_log, const at::Tensor& a, const at::Ten
   CHECK_DIM(2, a);
   CHECK_DIM(2, b);
   CHECK_DIM(1, dt_bias);
-  CHECK_CONTIGUOUS(a);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(a);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(b);
   CHECK_EQ(A_log.size(0), a.size(1));
   CHECK_EQ(A_log.size(0), dt_bias.size(0));
   int batch = a.size(0);
@@ -2712,7 +3408,54 @@ fused_gdn_gating_cpu(const at::Tensor& A_log, const at::Tensor& a, const at::Ten
         out.data_ptr<float>(),
         beta.data_ptr<scalar_t>(),
         batch,
-        num_heads);
+        num_heads,
+        a.stride(0),
+        b.stride(0));
   });
   return std::make_tuple(out, beta);
 }
+
+#if defined(__riscv_v)
+TORCH_LIBRARY_FRAGMENT(_C, rvv_gdn_single_decode_ops) {
+  rvv_gdn_single_decode_ops.def(
+      "riscv_gdn_single_decode(Tensor qkv, Tensor a, Tensor b, Tensor conv_weight, "
+      "Tensor(a!) conv_state, Tensor(b!) ssm_state, Tensor slots, Tensor starts, "
+      "Tensor A_log, Tensor dt_bias, Tensor(c!) out) -> bool");
+  rvv_gdn_single_decode_ops.def(
+      "riscv_gdn_single_decode.gated(Tensor qkv, Tensor a, Tensor b, "
+      "Tensor conv_weight, Tensor(a!) conv_state, Tensor(b!) ssm_state, "
+      "Tensor slots, Tensor starts, Tensor A_log, Tensor dt_bias, Tensor(c!) out, "
+      "Tensor? z, Tensor? norm_weight, float epsilon, int activation) -> bool");
+  rvv_gdn_single_decode_ops.impl("riscv_gdn_single_decode", c10::DispatchKey::CPU,
+                                 &rvv_gdn_single_decode);
+  rvv_gdn_single_decode_ops.impl("riscv_gdn_single_decode.gated",
+                                 c10::DispatchKey::CPU, &rvv_gdn_single_decode_gated);
+#if defined(__riscv_zvfbfwma)
+  rvv_gdn_single_decode_ops.def(
+      "riscv_gdn_single_decode.projected(Tensor qkv, Tensor a, Tensor b, "
+      "Tensor conv_weight, Tensor(a!) conv_state, Tensor(b!) ssm_state, "
+      "Tensor slots, Tensor starts, Tensor A_log, Tensor dt_bias, Tensor(c!) out, "
+      "Tensor? z, Tensor? norm_weight, float epsilon, int activation, "
+      "Tensor projection_weight) -> bool");
+  rvv_gdn_single_decode_ops.impl("riscv_gdn_single_decode.projected",
+                                 c10::DispatchKey::CPU,
+                                 &rvv_gdn_single_decode_projected);
+  rvv_gdn_single_decode_ops.def(
+      "riscv_gdn_single_decode.layer(Tensor hidden, Tensor qkvz_weight, "
+      "Tensor ba_weight, Tensor conv_weight, Tensor(a!) conv_state, "
+      "Tensor(b!) ssm_state, Tensor slots, Tensor starts, Tensor A_log, "
+      "Tensor dt_bias, Tensor(c!) out, Tensor norm_weight, float epsilon, "
+      "int activation, Tensor projection_weight) -> bool");
+  rvv_gdn_single_decode_ops.impl("riscv_gdn_single_decode.layer",
+                                 c10::DispatchKey::CPU, &rvv_gdn_single_decode_layer);
+  rvv_gdn_single_decode_ops.def(
+      "try_rvv_gdn_decode_layer(Tensor hidden, Tensor qkvz_weight, "
+      "Tensor ba_weight, Tensor conv_weight, Tensor(a!) conv_cache, "
+      "Tensor(b!) ssm_state, Tensor slots, Tensor starts, Tensor A_log, "
+      "Tensor dt_bias, Tensor norm_weight, float epsilon, int activation, "
+      "Tensor projection_weight, bool conv_dim_first) -> Tensor?");
+  rvv_gdn_single_decode_ops.impl("try_rvv_gdn_decode_layer", c10::DispatchKey::CPU,
+                                 &try_rvv_gdn_decode_layer);
+#endif
+}
+#endif

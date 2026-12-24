@@ -7,6 +7,10 @@
 #include <limits>
 #include <vector>
 
+#if defined(__riscv_v)
+  #include "riscv/topk_topp.h"
+#endif
+
 namespace {
 constexpr float kPadSentinel = -1e30f;      // logits below this are PAD
 constexpr float kBoundaryTol = 1e-5f;       // tie tolerance for top-p cut
@@ -143,6 +147,9 @@ static inline vec_op::FP32Vec16 zero_pad_lanes(const vec_op::FP32Vec16& v,
 FORCE_INLINE static double sum_gt_to_double(const float* buf, int n,
                                             float threshold) {
   double s = 0.0;
+#if defined(__riscv_v)
+  vllm::riscv::gather_above(buf, n, threshold, nullptr, &s);
+#else
   int j = 0;
 #if defined(__aarch64__)
   Fp64Acc16 acc;
@@ -173,11 +180,15 @@ FORCE_INLINE static double sum_gt_to_double(const float* buf, int n,
 #endif
   for (; j < n; ++j)
     if (buf[j] > threshold) s += (double)buf[j];
+#endif
   return s;
 }
 
 FORCE_INLINE static int count_within_tol(const float* row, int V, float center,
                                          float tol) {
+#if defined(__riscv_v)
+  return vllm::riscv::count_within_tol(row, V, center, tol);
+#else
   int n = 0;
   int i = 0;
 #if defined(__aarch64__)
@@ -206,10 +217,14 @@ FORCE_INLINE static int count_within_tol(const float* row, int V, float center,
   for (; i < V; ++i)
     if (fabsf(row[i] - center) < tol) ++n;
   return n;
+#endif
 }
 
 FORCE_INLINE static void mask_write_below(float* row, int V, float threshold,
                                           float fill) {
+#if defined(__riscv_v)
+  vllm::riscv::mask_below(row, V, threshold, fill);
+#else
   int i = 0;
 #if defined(__aarch64__)
   const float32x4_t thr = vdupq_n_f32(threshold);
@@ -233,6 +248,7 @@ FORCE_INLINE static void mask_write_below(float* row, int V, float threshold,
 #endif
   for (; i < V; ++i)
     if (!(row[i] > threshold)) row[i] = fill;
+#endif
 }
 
 // Vectorised max/min/finite-count over row[0..V). PAD lanes (<= pad_sentinel)
@@ -244,7 +260,10 @@ FORCE_INLINE static void vec_max_min_with_pad_blend(
   int i = 0;
   float max_l = -1e38f, min_l = 1e38f;
   int n_finite = 0;
-#if defined(__aarch64__)
+#if defined(__riscv_v)
+  n_finite = vllm::riscv::scan_above(row, V, pad_sentinel, min_l, &max_l);
+  i = V;
+#elif defined(__aarch64__)
   {
     const float pos_inf_val = std::numeric_limits<float>::infinity();
     vec_op::FP32Vec16 maxv(row[0]);
@@ -299,6 +318,9 @@ FORCE_INLINE static void vec_max_min_with_pad_blend(
 FORCE_INLINE static int gather_outliers(const float* buf, int n,
                                         float threshold, float* out,
                                         double* sum_out) {
+#if defined(__riscv_v)
+  return vllm::riscv::gather_above(buf, n, threshold, out, sum_out);
+#else
   int m = 0;
   double s = 0.0;
   for (int j = 0; j < n; ++j) {
@@ -310,6 +332,7 @@ FORCE_INLINE static int gather_outliers(const float* buf, int n,
   }
   if (sum_out) *sum_out = s;
   return m;
+#endif
 }
 
 static inline void compute_mean_std(const float* row, int V, float* avg_out,
@@ -427,7 +450,10 @@ static void scan_pivot_stats(const float* buf, int n, float pivot, float tol,
   float ma = std::numeric_limits<float>::infinity();
   int na = 0;
   int i = 0;
-#if defined(__aarch64__)
+#if defined(__riscv_v)
+  na = vllm::riscv::scan_above(buf, n, pivot, ma);
+  i = n;
+#elif defined(__aarch64__)
   {
     const float32x4_t vpivot = vdupq_n_f32(pivot);
     const float32x4_t pos_inf =

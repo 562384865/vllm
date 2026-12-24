@@ -641,6 +641,24 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "float epsilon) -> ()");
   ops.impl("fused_add_rms_norm", torch::kCPU, &fused_add_rms_norm);
 
+  // RMS normalization with an FP32 weight (Gemma-style pre-offset).
+  ops.def(
+      "rms_norm_mixed(Tensor! out, Tensor input, Tensor weight, "
+      "float epsilon) -> ()");
+  ops.impl("rms_norm_mixed", torch::kCPU, &rms_norm_mixed);
+
+  ops.def(
+      "fused_add_rms_norm_mixed(Tensor! input, Tensor! residual, Tensor "
+      "weight, float epsilon) -> ()");
+  ops.impl("fused_add_rms_norm_mixed", torch::kCPU, &fused_add_rms_norm_mixed);
+
+  // RMS normalization with optional gating (GDN output norm).
+  ops.def(
+      "rms_norm_gated(Tensor! out, Tensor input, Tensor? z, Tensor weight, "
+      "float epsilon, int group_size, bool norm_before_gate, "
+      "int activation) -> ()");
+  ops.impl("rms_norm_gated", torch::kCPU, &rms_norm_gated);
+
   // Rotary embedding
   // Apply GPT-NeoX or GPT-J style rotary embedding to query and key.
   ops.def(
@@ -1022,6 +1040,25 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "bool skip_weighted, "
       "str act, str isa) -> ()");
   ops.impl("cpu_fused_moe", torch::kCPU, &cpu_fused_moe);
+  ops.def(
+      "qwen_ffn_single_token(Tensor x, Tensor gate_w, Tensor shared_gu_w, "
+      "Tensor shared_down_w, Tensor? shared_gate_w, Tensor w13, Tensor w2, "
+      "int topk, bool renormalize, Tensor(a!) out) -> ()");
+  ops.impl("qwen_ffn_single_token", torch::kCPU, &qwen_ffn_single_token);
+  ops.def(
+      "qwen_shared_routed_single_token(Tensor x, Tensor shared_gu_w, "
+      "Tensor shared_down_w, Tensor shared_gate_w, Tensor w13, Tensor w2, "
+      "Tensor topk_weights, Tensor topk_ids, Tensor(a!) out) -> ()");
+  ops.impl("qwen_shared_routed_single_token", torch::kCPU,
+           &qwen_shared_routed_single_token);
+#if defined(__riscv_zvfbfwma)
+  ops.def(
+      "qwen_shared_routed_top8_single_token(Tensor x, Tensor gate_w, "
+      "Tensor shared_gu_w, Tensor shared_down_w, Tensor shared_gate_w, "
+      "Tensor w13, Tensor w2, Tensor(a!) out) -> ()");
+  ops.impl("qwen_shared_routed_top8_single_token", torch::kCPU,
+           &qwen_shared_routed_top8_single_token);
+#endif
 
 #if (defined(ARM_I8MM_SUPPORT) && defined(ARM_BF16_SUPPORT) && \
      !defined(__APPLE__)) ||                                   \

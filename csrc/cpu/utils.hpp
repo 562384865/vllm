@@ -59,7 +59,15 @@ struct Counter {
 };
 
 inline int64_t get_available_l2_size() {
-#if defined(__s390x__) || defined(__powerpc__)
+#if defined(__riscv)
+  static int64_t size = []() {
+    long sys_l2 = sysconf(_SC_LEVEL2_CACHE_SIZE);
+    uint32_t l2_cache_size =
+        sys_l2 > 0 ? static_cast<uint32_t>(sys_l2) : 256 * 1024;
+    return static_cast<int64_t>(l2_cache_size) >> 1;
+  }();
+  return size;
+#elif defined(__s390x__) || defined(__powerpc__)
   static int64_t size = []() {
     uint32_t l2_cache_size = 0;
     auto caps = at::cpu::get_cpu_capabilities();

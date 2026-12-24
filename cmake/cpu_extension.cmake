@@ -21,6 +21,19 @@ set(ENABLE_RVV_BF16 $ENV{VLLM_CPU_RVV_BF16})
 
 include_directories("${CMAKE_SOURCE_DIR}/csrc")
 
+option(VLLM_PACC "Enable the PACC matrix-offload backend" OFF)
+if(VLLM_PACC)
+    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
+        message(FATAL_ERROR "VLLM_PACC is only supported on riscv64")
+    endif()
+    if(NOT PACC_ROOT)
+        message(FATAL_ERROR "VLLM_PACC=ON requires -DPACC_ROOT=<pacc library root>")
+    endif()
+    message(STATUS "PACC backend enabled: ${PACC_ROOT}")
+    include_directories("${PACC_ROOT}/include")
+    add_compile_definitions(VLLM_PACC)
+endif()
+
 set (ENABLE_NUMA TRUE)
 
 #
@@ -275,7 +288,7 @@ elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
         # define automatically when those extensions appear in -march.
         if(RVV_BF16_FOUND)
             message(STATUS "BF16 extension detected")
-            set(MARCH_FLAGS -march=rv64gcv_zvfh_zfbfmin_zvfbfmin_zvl${VLLM_RVV_VLEN}b -mrvv-vector-bits=zvl -mabi=lp64d)
+            set(MARCH_FLAGS -march=rv64gcv_zvfh_zfbfmin_zvfbfwma_zvl${VLLM_RVV_VLEN}b -mrvv-vector-bits=zvl -mabi=lp64d)
         elseif(RVV_FP16_FOUND)
             message(WARNING "BF16 functionality is not available.")
             set(MARCH_FLAGS -march=rv64gcv_zvfh_zvl${VLLM_RVV_VLEN}b -mrvv-vector-bits=zvl -mabi=lp64d)
@@ -420,7 +433,18 @@ if (ENABLE_X86_ISA OR (ASIMD_FOUND AND NOT APPLE_SILICON_FOUND) OR POWER9_FOUND 
             add_subdirectory("${onednn_SOURCE_DIR}" "${onednn_BINARY_DIR}")
         endif()
     else()
-        FetchContent_MakeAvailable(oneDNN)
+        # GCC 15.2 ICEs in oneDNN on RISC-V (early inliner and tree-ssa-pre).
+        # Scope the workaround to the oneDNN subdirectory only.
+        if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+            CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
+            set(_VLLM_SAVED_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+            set(CMAKE_CXX_FLAGS
+                "${CMAKE_CXX_FLAGS} -fno-early-inlining -fno-tree-pre")
+            FetchContent_MakeAvailable(oneDNN)
+            set(CMAKE_CXX_FLAGS "${_VLLM_SAVED_CXX_FLAGS}")
+        else()
+            FetchContent_MakeAvailable(oneDNN)
+        endif()
     endif()
     set(CMAKE_BUILD_TYPE ${VLLM_BUILD_TYPE})
     add_library(dnnl_ext OBJECT "csrc/cpu/dnnl_helper.cpp")
@@ -510,9 +534,21 @@ set(VLLM_EXT_SRC
 
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64" AND VLLM_RVV_VLEN AND
         VLLM_RVV_VLEN GREATER 0 AND (RVV_FP16_FOUND OR RVV_BF16_FOUND))
+    set_source_files_properties(
+        "csrc/cpu/pacc/local_pack/pacc_mat.cpp"
+        "csrc/cpu/riscv/causal_conv1d.cpp"
+        "csrc/cpu/riscv/linear.cpp"
+        "csrc/cpu/riscv/packed_bf16.cpp"
+        PROPERTIES COMPILE_OPTIONS "-O3")
     set(VLLM_EXT_SRC
         "csrc/cpu/cpu_wna16.cpp"
+        "csrc/cpu/pacc/local_pack/pacc_mat.cpp"
+        "csrc/cpu/riscv/causal_conv1d.cpp"
+        "csrc/cpu/riscv/linear.cpp"
+        "csrc/cpu/riscv/packed_bf16.cpp"
         ${VLLM_EXT_SRC})
+elseif (VLLM_PACC)
+    message(FATAL_ERROR "VLLM_PACC requires an RVV CPU build")
 endif()
 
 if (S390_FOUND)
@@ -558,6 +594,38 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
     set(VLLM_EXT_SRC
         "csrc/cpu/sgl-kernels/gemm_int4.cpp"
         ${VLLM_EXT_SRC})
+endif()
+
+if (VLLM_PACC)
+    set(VLLM_PACC_LOCAL_PACK
+        "csrc/cpu/pacc/local_pack/mat_mul.cpp"
+        "csrc/cpu/pacc/local_pack/mat_mul_base.cpp"
+        "csrc/cpu/pacc/local_pack/mat_mul_opt.cpp")
+    set_source_files_properties(${VLLM_PACC_LOCAL_PACK}
+        PROPERTIES COMPILE_OPTIONS "-O3")
+    set(VLLM_EXT_SRC
+        ${VLLM_PACC_LOCAL_PACK}
+        "csrc/cpu/pacc/pacc_context.cpp"
+        "csrc/cpu/pacc/device_runtime.cpp"
+        "csrc/cpu/pacc/device_stats.cpp"
+        "csrc/cpu/pacc/pacc_linear.cpp"
+        "csrc/cpu/pacc/pacc_epilogue.cpp"
+        "csrc/cpu/pacc/pacc_moe.cpp"
+        "csrc/cpu/pacc/pacc_fa.cpp"
+        "csrc/cpu/pacc/pacc_bindings.cpp"
+        ${VLLM_EXT_SRC})
+    if(EXISTS "${PACC_ROOT}/lib/libpacc_library.a")
+        set(VLLM_PACC_LIB "${PACC_ROOT}/lib/libpacc_library.a")
+    elseif(EXISTS "${PACC_ROOT}/lib/libpacc_actual.a")
+        set(VLLM_PACC_LIB "${PACC_ROOT}/lib/libpacc_actual.a")
+    else()
+        message(FATAL_ERROR "PACC library not found under ${PACC_ROOT}/lib")
+    endif()
+    list(APPEND LIBS ${VLLM_PACC_LIB} pthread m)
+endif()
+
+if (VLLM_PACC AND RVV_BF16_FOUND AND VLLM_RVV_VLEN)
+    list(APPEND VLLM_EXT_SRC "csrc/cpu/riscv/qwen35_decode_step.cpp")
 endif()
 
 if (ENABLE_X86_ISA)
