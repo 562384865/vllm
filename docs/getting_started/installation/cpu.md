@@ -423,4 +423,7 @@ For the measured B2P02 configuration, run the service/offline benchmark with
 `VLLM_RVV_QWEN35_LAYER_DECODE=1`, `VLLM_RVV_QWEN35_NATIVE_DECODE=1`,
 `VLLM_RVV_GDN_DECODE=1`, and both THP levels set to `always`.
 `VLLM_PACC_STRICT=1` makes missing PACC binding fail loudly instead of falling
-back; keep it off while checking compatibility on a new board.
+back; keep it off while checking compatibility on a new board. The measured
+B2P02 build links the PACC user library from `lanxin/unified_addr_space/llama-library`
+(`lib/libpacc_library.a`, headers under `include`); pass its root as
+`-DPACC_ROOT`.
