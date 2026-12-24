@@ -209,6 +209,29 @@ class GemmaRMSNorm(CustomOp):
             )
             if out is not None:
                 return out, residual_out
+        if (
+            self._cache_cpu_weight
+            and torch.is_inference_mode_enabled()
+            and not torch.compiler.is_compiling()
+            and add_norm.is_preferred_eager_provider("vllm_c")
+            and x.ndim == 2
+            and residual is not None
+            and x.dtype == torch.bfloat16
+            and residual.dtype == torch.bfloat16
+            and x.shape == residual.shape
+            and x.is_contiguous()
+            and residual.is_contiguous()
+            and x.numel() > 0
+            and x.size(1) % 32 == 0
+            and x.data_ptr() != residual.data_ptr()
+            and weight.dtype == torch.float32
+            and weight.is_contiguous()
+            and hasattr(torch.ops._C, "fused_add_rms_norm_mixed")
+        ):
+            torch.ops._C.fused_add_rms_norm_mixed(
+                x, residual, weight, self.variance_epsilon
+            )
+            return x, residual
         return add_norm(x, residual, weight, self.variance_epsilon)
 
     def forward_cuda(

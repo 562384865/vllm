@@ -845,9 +845,28 @@ class MoERunner(MoERunnerInterface):
             )
         else:
             fused_output = self.apply_routed_output_transform(fused_output)
-            result = (
-                fused_output if shared_output is None else shared_output + fused_output
-            )
+            if shared_output is None:
+                result = fused_output
+            else:
+                add_inplace = getattr(
+                    torch.ops._C, "riscv_add_bf16_inplace_", None
+                )
+                if (
+                    add_inplace is not None
+                    and not torch.compiler.is_compiling()
+                    and not torch.is_grad_enabled()
+                    and shared_output.device.type == "cpu"
+                    and fused_output.device.type == "cpu"
+                    and shared_output.dtype == torch.bfloat16
+                    and fused_output.dtype == torch.bfloat16
+                    and shared_output.shape == fused_output.shape
+                    and shared_output.is_contiguous()
+                    and fused_output.is_contiguous()
+                ):
+                    add_inplace(shared_output, fused_output)
+                    result = shared_output
+                else:
+                    result = shared_output + fused_output
 
         result = self._maybe_reduce_final_output(
             result, og_hidden_dim_post_xform, fused_output_is_reduced

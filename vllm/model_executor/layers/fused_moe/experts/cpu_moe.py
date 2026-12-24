@@ -3,6 +3,7 @@
 """CPU fused MoE experts."""
 
 import math
+import os
 import sys
 from typing import TYPE_CHECKING, cast
 
@@ -56,6 +57,26 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 logger = init_logger(__name__)
+
+_LOSSLESS_PREFILL_WORKSPACE = None
+
+
+def _primary_lossless_enabled() -> bool:
+    return os.environ.get("VLLM_EXPERIMENT_RVV_MOE_PRIMARY") == "1"
+
+
+def _lossless_prefill_workspace(device, dtype):
+    global _LOSSLESS_PREFILL_WORKSPACE
+    if (
+        _LOSSLESS_PREFILL_WORKSPACE is None
+        or _LOSSLESS_PREFILL_WORKSPACE[0].device != device
+        or _LOSSLESS_PREFILL_WORKSPACE[0].dtype != dtype
+    ):
+        _LOSSLESS_PREFILL_WORKSPACE = (
+            torch.empty((256, 1024, 2048), device=device, dtype=dtype),
+            torch.empty((256, 2048, 512), device=device, dtype=dtype),
+        )
+    return _LOSSLESS_PREFILL_WORKSPACE
 
 _CPU_ACT_METHODS = {
     MoEActivation.SILU: CPUActMethod.SILU_AND_MUL,
@@ -293,6 +314,27 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
         replace_parameter(
             layer, "w2_weight", cpu_prepack_moe_weight(layer.w2_weight, self.isa)
         )
+        if (
+            _primary_lossless_enabled()
+            and hasattr(torch.ops._C, "riscv_pack_moe_lossless")
+            and tuple(layer.w13_weight.shape) == (256, 1024, 2048)
+            and tuple(layer.w2_weight.shape) == (256, 2048, 512)
+        ):
+            handle = int(
+                torch.ops._C.riscv_pack_moe_lossless(
+                    layer.w13_weight, layer.w2_weight
+                )
+            )
+            layer._rvv_lossless_moe_handle = handle
+            self._rvv_lossless_moe_handle = handle
+            old13, old2 = layer.w13_weight, layer.w2_weight
+            layer.w13_weight = torch.nn.Parameter(
+                torch.empty_like(old13, device="meta"), requires_grad=False
+            )
+            layer.w2_weight = torch.nn.Parameter(
+                torch.empty_like(old2, device="meta"), requires_grad=False
+            )
+            del old13, old2
 
     def workspace_shapes(
         self,
@@ -365,6 +407,21 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
                 str(activation.value).lower(),
             )
             return
+        lossless_handle = getattr(self, "_rvv_lossless_moe_handle", None)
+        if lossless_handle is not None:
+            ws13, ws2 = _lossless_prefill_workspace(
+                hidden_states.device, hidden_states.dtype
+            )
+            active_ids = torch.unique(topk_ids.reshape(-1))
+            if active_ids.numel() < 256:
+                torch.ops._C.riscv_unpack_moe_lossless_active(
+                    lossless_handle, ws13, ws2, active_ids
+                )
+            else:
+                torch.ops._C.riscv_unpack_moe_lossless(
+                    lossless_handle, ws13, ws2
+                )
+            w1, w2 = ws13, ws2
         cpu_fused_moe(
             output,
             hidden_states,
