@@ -577,7 +577,7 @@ def _cpu_gdn_attention_nonspec(
             zero_op = getattr(torch.ops._C, "riscv_zero_state_slots", None)
             if (
                 zero_op is not None
-                and ssm_state.is_contiguous()
+                and ssm_state.stride(-1) == 1
                 and no_initial_state.dtype == torch.int32
             ):
                 zero_op(ssm_state, no_initial_state)
@@ -1042,7 +1042,15 @@ def _spec_aware_nonspec_subset(
     # separate scatter-back is needed after the call.
     no_initial_state = prefill_state_indices[~has_initial_state]
     if no_initial_state.numel() > 0:
-        ssm_state[no_initial_state] = 0
+        zero_op = getattr(torch.ops._C, "riscv_zero_state_slots", None)
+        if (
+            zero_op is not None
+            and ssm_state.stride(-1) == 1
+            and no_initial_state.dtype == torch.int32
+        ):
+            zero_op(ssm_state, no_initial_state)
+        else:
+            ssm_state[no_initial_state] = 0
     attn_out, _ = ops.chunk_gated_delta_rule_cpu(
         query=query,
         key=key,

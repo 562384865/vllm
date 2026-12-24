@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar
 if TYPE_CHECKING:
     from vllm.config.cache import CacheDType
 
+import numpy as np
 import torch
 
 from vllm import _cpu_ops as ops
@@ -136,6 +137,23 @@ class CPUAttentionMetadata:
     encoder_cache: torch.Tensor | None = None
 
 
+
+def _rvv_decode_sched_band(seq_len: int) -> tuple[int, int]:
+    if seq_len <= 288:
+        return 1, 288
+    k = max(1, (seq_len - 33) // 256)
+    while True:
+        start = 33 + 256 * k + 32 * ((k - 1) // 4)
+        nxt = 33 + 256 * (k + 1) + 32 * (k // 4)
+        if seq_len < start and k > 1:
+            k -= 1
+            continue
+        if seq_len >= nxt:
+            k += 1
+            continue
+        return start, nxt - 1
+
+
 class CPUAttentionMetadataBuilder(AttentionMetadataBuilder[CPUAttentionMetadata]):
     def __init__(
         self,
@@ -209,6 +227,120 @@ class CPUAttentionMetadataBuilder(AttentionMetadataBuilder[CPUAttentionMetadata]
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> CPUAttentionMetadata:
+        m = common_attn_metadata
+        fast_common = (
+            common_prefix_len == 0
+            and m is getattr(self, "_last_fast_common", None)
+        )
+        if fast_common or (
+            common_prefix_len == 0
+            and m.num_reqs == 1
+            and m.num_actual_tokens == 1
+            and m.max_query_len == 1
+            and m.causal is True
+            and not self.is_cross_attention
+            and self.is_encoder_only_attention is False
+            and self.num_heads == 16
+            and self.num_kv_heads == 2
+            and self.head_dim == 256
+            and self.window_size == -1
+            and self.isa == "rvv"
+            and self.dtype == torch.bfloat16
+            and envs.VLLM_CPU_ATTN_SPLIT_KV
+        ):
+            seq_len = m.max_seq_len
+            sched_cache = getattr(self, "_rvv_decode_sched_cache", None)
+            if sched_cache is not None:
+                tensor, old_len, band, i32 = sched_cache
+                if old_len == seq_len:
+                    scheduler_metadata = tensor
+                elif band[0] <= seq_len <= band[1]:
+                    num_wi = int(i32[68 // 4])
+                    for wi in range(num_wi):
+                        off = (192 + wi * 48 + 28) // 4
+                        if int(i32[off]) == old_len:
+                            i32[off] = seq_len
+                    sched_cache[1] = seq_len
+                    scheduler_metadata = tensor
+                else:
+                    new_band = _rvv_decode_sched_band(seq_len)
+                    if new_band == band:
+                        num_wi = int(i32[68 // 4])
+                        for wi in range(num_wi):
+                            off = (192 + wi * 48 + 28) // 4
+                            if int(i32[off]) == old_len:
+                                i32[off] = seq_len
+                        sched_cache[1] = seq_len
+                        scheduler_metadata = tensor
+                    else:
+                        scheduler_metadata = ops.cpu_attn_get_scheduler_metadata(
+                            num_reqs=1,
+                            num_heads=self.num_heads,
+                            num_kv_heads=self.num_kv_heads,
+                            head_dim=self.head_dim,
+                            seq_lens=m.seq_lens,
+                            dtype=self.dtype,
+                            query_start_loc=m.query_start_loc,
+                            causal=True,
+                            sliding_window_size=self.window_size,
+                            isa=self.isa,
+                            enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
+                            dynamic_causal=None,
+                            kv_cache_dtype=self.kv_cache_dtype,
+                        )
+                        sched_cache[0] = scheduler_metadata
+                        sched_cache[1] = seq_len
+                        sched_cache[2] = new_band
+                        sched_cache[3] = scheduler_metadata.numpy().view(np.int32)
+            else:
+                scheduler_metadata = ops.cpu_attn_get_scheduler_metadata(
+                    num_reqs=1,
+                    num_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    seq_lens=m.seq_lens,
+                    dtype=self.dtype,
+                    query_start_loc=m.query_start_loc,
+                    causal=True,
+                    sliding_window_size=self.window_size,
+                    isa=self.isa,
+                    enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
+                    dynamic_causal=None,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                )
+                self._rvv_decode_sched_cache = [
+                    scheduler_metadata,
+                    seq_len,
+                    _rvv_decode_sched_band(seq_len),
+                    scheduler_metadata.numpy().view(np.int32),
+                ]
+            attn_metadata = getattr(self, "_single_decode_metadata", None)
+            if attn_metadata is None:
+                attn_metadata = CPUAttentionMetadata(
+                    num_actual_tokens=1,
+                    max_query_len=1,
+                    query_start_loc=m.query_start_loc,
+                    max_seq_len=seq_len,
+                    seq_lens=m.seq_lens,
+                    block_table=m.block_table_tensor,
+                    slot_mapping=m.slot_mapping,
+                    scheduler_metadata=scheduler_metadata,
+                    causal=True,
+                    encoder_cache=None,
+                    dynamic_causal=None,
+                )
+                self._single_decode_metadata = attn_metadata
+            else:
+                attn_metadata.max_seq_len = seq_len
+                attn_metadata.scheduler_metadata = scheduler_metadata
+                if not fast_common:
+                    attn_metadata.query_start_loc = m.query_start_loc
+                    attn_metadata.seq_lens = m.seq_lens
+                    attn_metadata.block_table = m.block_table_tensor
+                    attn_metadata.slot_mapping = m.slot_mapping
+            if not fast_common:
+                self._last_fast_common = m
+            return attn_metadata
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         max_query_len = common_attn_metadata.max_query_len
@@ -259,21 +391,134 @@ class CPUAttentionMetadataBuilder(AttentionMetadataBuilder[CPUAttentionMetadata]
             )
             block_table_tensor = encoder_block_table
 
-        scheduler_metadata = ops.cpu_attn_get_scheduler_metadata(
-            num_reqs=num_reqs,
-            num_heads=self.num_heads,
-            num_kv_heads=self.num_kv_heads,
-            head_dim=self.head_dim,
-            seq_lens=seq_lens,
-            dtype=self.dtype,
-            query_start_loc=query_start_loc,
-            causal=causal,
-            sliding_window_size=self.window_size,
-            isa=self.isa,
-            enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
-            dynamic_causal=dynamic_casual,
-            kv_cache_dtype=self.kv_cache_dtype,
-        )
+        scheduler_metadata = None
+        sched_cache = getattr(self, "_rvv_decode_sched_cache", None)
+        if (
+            num_reqs == 1
+            and num_actual_tokens == 1
+            and max_query_len == 1
+            and causal is True
+            and dynamic_casual is None
+            and not self.is_cross_attention
+            and self.is_encoder_only_attention is False
+            and self.num_heads == 16
+            and self.num_kv_heads == 2
+            and self.head_dim == 256
+            and self.window_size == -1
+            and self.isa == "rvv"
+            and self.dtype == torch.bfloat16
+            and envs.VLLM_CPU_ATTN_SPLIT_KV
+        ):
+            seq_len = max_seq_len
+            if sched_cache is not None:
+                tensor, old_len, band, i32 = sched_cache
+                if old_len == seq_len:
+                    scheduler_metadata = tensor
+                else:
+                    new_band = _rvv_decode_sched_band(seq_len)
+                    if new_band == band:
+                        num_wi = int(i32[68 // 4])
+                        for wi in range(num_wi):
+                            off = (192 + wi * 48 + 28) // 4
+                            if int(i32[off]) == old_len:
+                                i32[off] = seq_len
+                        sched_cache[1] = seq_len
+                        scheduler_metadata = tensor
+                    else:
+                        scheduler_metadata = ops.cpu_attn_get_scheduler_metadata(
+                            num_reqs=num_reqs,
+                            num_heads=self.num_heads,
+                            num_kv_heads=self.num_kv_heads,
+                            head_dim=self.head_dim,
+                            seq_lens=seq_lens,
+                            dtype=self.dtype,
+                            query_start_loc=query_start_loc,
+                            causal=causal,
+                            sliding_window_size=self.window_size,
+                            isa=self.isa,
+                            enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
+                            dynamic_causal=dynamic_casual,
+                            kv_cache_dtype=self.kv_cache_dtype,
+                        )
+                        sched_cache[0] = scheduler_metadata
+                        sched_cache[1] = seq_len
+                        sched_cache[2] = new_band
+                        sched_cache[3] = scheduler_metadata.numpy().view(np.int32)
+            else:
+                scheduler_metadata = ops.cpu_attn_get_scheduler_metadata(
+                    num_reqs=num_reqs,
+                    num_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    seq_lens=seq_lens,
+                    dtype=self.dtype,
+                    query_start_loc=query_start_loc,
+                    causal=causal,
+                    sliding_window_size=self.window_size,
+                    isa=self.isa,
+                    enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
+                    dynamic_causal=dynamic_casual,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                )
+                self._rvv_decode_sched_cache = [
+                    scheduler_metadata,
+                    seq_len,
+                    _rvv_decode_sched_band(seq_len),
+                    scheduler_metadata.numpy().view(np.int32),
+                ]
+        if scheduler_metadata is None:
+            scheduler_metadata = ops.cpu_attn_get_scheduler_metadata(
+                num_reqs=num_reqs,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                seq_lens=seq_lens,
+                dtype=self.dtype,
+                query_start_loc=query_start_loc,
+                causal=causal,
+                sliding_window_size=self.window_size,
+                isa=self.isa,
+                enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
+                dynamic_causal=dynamic_casual,
+                kv_cache_dtype=self.kv_cache_dtype,
+            )
+
+        if (
+            num_reqs == 1
+            and num_actual_tokens == 1
+            and max_query_len == 1
+            and encoder_cache_tensor is None
+            and dynamic_casual is None
+        ):
+            attn_metadata = getattr(self, "_single_decode_metadata", None)
+            if attn_metadata is None:
+                attn_metadata = CPUAttentionMetadata(
+                    num_actual_tokens=1,
+                    max_query_len=1,
+                    query_start_loc=query_start_loc,
+                    max_seq_len=max_seq_len,
+                    seq_lens=seq_lens,
+                    block_table=block_table_tensor,
+                    slot_mapping=slot_mapping,
+                    scheduler_metadata=scheduler_metadata,
+                    causal=causal,
+                    encoder_cache=None,
+                    dynamic_causal=None,
+                )
+                self._single_decode_metadata = attn_metadata
+            else:
+                attn_metadata.num_actual_tokens = 1
+                attn_metadata.max_query_len = 1
+                attn_metadata.query_start_loc = query_start_loc
+                attn_metadata.max_seq_len = max_seq_len
+                attn_metadata.seq_lens = seq_lens
+                attn_metadata.block_table = block_table_tensor
+                attn_metadata.slot_mapping = slot_mapping
+                attn_metadata.scheduler_metadata = scheduler_metadata
+                attn_metadata.causal = causal
+                attn_metadata.encoder_cache = None
+                attn_metadata.dynamic_causal = None
+            return attn_metadata
 
         attn_metadata = CPUAttentionMetadata(
             num_actual_tokens=num_actual_tokens,
@@ -456,7 +701,7 @@ class CPUAttentionBackendImpl(AttentionImpl):
             and attn_metadata.causal
             and attn_metadata.dynamic_causal is None
             and attn_metadata.num_decode_tokens == 0
-            and 512 <= num_actual_tokens <= 8192
+            and 512 <= num_actual_tokens <= 262144
             and query.dim() == 3
             and key.dim() == 3
             and value.dim() == 3
@@ -469,21 +714,121 @@ class CPUAttentionBackendImpl(AttentionImpl):
             and query.shape[2] == self.head_size
             and key.shape[2] == self.head_size
             and value.shape[2] == self.head_size
-            and attn_metadata.query_start_loc.numel() == 2
-            and attn_metadata.seq_lens.numel() == 1
-            and int(attn_metadata.query_start_loc[0].item()) == 0
-            and int(attn_metadata.query_start_loc[1].item()) == num_actual_tokens
-            and int(attn_metadata.seq_lens[0].item()) == num_actual_tokens
         ):
             from vllm.pacc.fa import pacc_fa_available, pacc_flash_attn
 
             if pacc_fa_available():
-                q = query[:num_actual_tokens]
-                k = key[:num_actual_tokens]
-                v = value[:num_actual_tokens]
-                o = output[:num_actual_tokens]
-                if pacc_flash_attn(q, k, v, o, self.scale, True):
-                    return output
+                qsl = attn_metadata.query_start_loc
+                seq_lens_meta = attn_metadata.seq_lens
+                nseq = qsl.numel() - 1
+                if (
+                    nseq >= 1
+                    and seq_lens_meta.numel() == nseq
+                    and int(qsl[0].item()) == 0
+                    and int(qsl[-1].item()) == num_actual_tokens
+                ):
+                    if nseq == 1:
+                        if int(seq_lens_meta[0].item()) == num_actual_tokens:
+                            q = query[:num_actual_tokens]
+                            k = key[:num_actual_tokens]
+                            v = value[:num_actual_tokens]
+                            o = output[:num_actual_tokens]
+                            if pacc_flash_attn(q, k, v, o, self.scale, True):
+                                return output
+                    else:
+                        qsl_list = qsl.tolist()
+                        seq_list = seq_lens_meta.tolist()
+                        prefill_segments = []
+                        decode_indices = []
+                        dec_positions = []
+                        valid = True
+                        for i in range(nseq):
+                            start = qsl_list[i]
+                            end = qsl_list[i + 1]
+                            qlen = end - start
+                            slen = seq_list[i]
+                            if qlen == slen and qlen >= 512:
+                                prefill_segments.append((start, end))
+                            elif qlen == 1 and slen > 1:
+                                decode_indices.append(i)
+                                dec_positions.append(start)
+                            else:
+                                valid = False
+                                break
+                        if valid and prefill_segments:
+                            ok = True
+                            for start, end in prefill_segments:
+                                if not pacc_flash_attn(
+                                    query[start:end],
+                                    key[start:end],
+                                    value[start:end],
+                                    output[start:end],
+                                    self.scale,
+                                    True,
+                                ):
+                                    ok = False
+                                    break
+                            if ok:
+                                if not decode_indices:
+                                    return output
+                                q_dec = torch.cat(
+                                    [query[pos:pos + 1] for pos in dec_positions],
+                                    dim=0,
+                                )
+                                out_dec = torch.empty_like(q_dec)
+                                qsl_dec = torch.tensor(
+                                    list(range(len(decode_indices) + 1)),
+                                    dtype=qsl.dtype,
+                                    device=qsl.device,
+                                )
+                                seq_dec = seq_lens_meta[decode_indices].to(
+                                    dtype=qsl.dtype
+                                ).contiguous()
+                                bt_dec = attn_metadata.block_table[
+                                    decode_indices
+                                ].contiguous()
+                                sched_dec = ops.cpu_attn_get_scheduler_metadata(
+                                    num_reqs=len(decode_indices),
+                                    num_heads=self.num_heads,
+                                    num_kv_heads=self.num_kv_heads,
+                                    head_dim=self.head_size,
+                                    seq_lens=seq_dec,
+                                    dtype=query.dtype,
+                                    query_start_loc=qsl_dec,
+                                    causal=True,
+                                    sliding_window_size=self.sliding_window,
+                                    isa=layer.isa,  # type: ignore
+                                    enable_kv_split=bool(envs.VLLM_CPU_ATTN_SPLIT_KV),
+                                    dynamic_causal=None,
+                                    kv_cache_dtype=self.kv_cache_dtype,
+                                )
+                                ops.cpu_attention_with_kv_cache(
+                                    query=q_dec,
+                                    key_cache=key_cache,
+                                    value_cache=value_cache,
+                                    output=out_dec,
+                                    query_start_loc=qsl_dec,
+                                    seq_lens=seq_dec,
+                                    scale=self.scale,
+                                    causal=True,
+                                    alibi_slopes=None,
+                                    sliding_window=self.sliding_window,
+                                    block_table=bt_dec,
+                                    softcap=self.logits_soft_cap,
+                                    scheduler_metadata=sched_dec,
+                                    s_aux=None,
+                                    dynamic_causal=None,
+                                    k_scale=layer._k_scale_float,
+                                    v_scale=layer._v_scale_float,
+                                    kv_cache_dtype=self.kv_cache_dtype,
+                                )
+                                for j, pos in enumerate(dec_positions):
+                                    row = out_dec[j:j + 1]
+                                    if output.dim() == 3:
+                                        output[pos:pos + 1].copy_(row)
+                                    else:
+                                        output[pos].copy_(row.reshape(-1))
+                                return output
         ops.cpu_attention_with_kv_cache(
             query=query[:num_actual_tokens],
             key_cache=key_cache,

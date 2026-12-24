@@ -1677,9 +1677,68 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     if mixed_qkvz is not None and ba_proj is not None:
                         return mixed_qkvz, ba_proj
 
+        fused = self._try_fused_prefill_qkvz_ba(hidden_states)
+        if fused is not None:
+            return fused
         mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
         ba, _ = self.in_proj_ba(hidden_states)
         return mixed_qkvz, ba
+
+    def _try_fused_prefill_qkvz_ba(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        cached = getattr(self, "_fused_qkvz_ba_cache", None)
+        if cached is None:
+            cached = False
+            try:
+                qkvz = self.in_proj_qkvz
+                ba = self.in_proj_ba
+                if (
+                    hidden_states.dim() == 2
+                    and hidden_states.size(0) > 1
+                    and hidden_states.size(1) % 64 == 0
+                    and self.tp_size == 1
+                    and type(qkvz.quant_method) is UnquantizedLinearMethod
+                    and type(ba.quant_method) is UnquantizedLinearMethod
+                    and qkvz.bias is None
+                    and ba.bias is None
+                    and hasattr(torch.ops._C, "riscv_pack_bf16_weight")
+                    and hasattr(torch.ops._C, "riscv_linear_bf16")
+                ):
+                    wq = getattr(qkvz, "_riscv_linear_orig_weight", None)
+                    wb = getattr(ba, "_riscv_linear_orig_weight", None)
+                    if (
+                        wq is not None
+                        and wb is not None
+                        and wq.dim() == 2
+                        and wb.dim() == 2
+                        and wq.size(1) == hidden_states.size(1)
+                        and wb.size(1) == hidden_states.size(1)
+                        and wq.size(0) % 64 == 0
+                        and wb.size(0) % 64 == 0
+                    ):
+                        combined = torch.cat([wq, wb], dim=0).contiguous()
+                        packed, ok = torch.ops._C.riscv_pack_bf16_weight(
+                            combined, True
+                        )
+                        if ok and packed is not None:
+                            cached = (packed, int(wq.size(0)), int(combined.size(0)))
+            except Exception:
+                cached = False
+            self._fused_qkvz_ba_cache = cached
+        if not cached:
+            return None
+        packed, n_qkvz, n_total = cached
+        if (
+            hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+        ):
+            return None
+        out = hidden_states.new_empty((hidden_states.size(0), n_total))
+        torch.ops._C.riscv_linear_bf16(
+            hidden_states, packed, n_total, None, True, out
+        )
+        return out[:, :n_qkvz], out[:, n_qkvz:]
 
     def forward_cpu(
         self,

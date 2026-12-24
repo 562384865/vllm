@@ -431,6 +431,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         fast_build: bool = False,
     ) -> GDNAttentionMetadata:
         m = common_attn_metadata
+        cached = getattr(self, "_single_decode_cache", None)
+        if cached is not None and cached[0] is m:
+            return cached[1]
 
         query_start_loc = m.query_start_loc
         query_start_loc_cpu = m.query_start_loc_cpu
@@ -446,6 +449,42 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 self.vllm_config.cache_config.enable_prefix_caching,
                 self.num_speculative_blocks,
             )
+
+        if (
+            num_decode_draft_tokens_cpu is None
+            and m.num_reqs == 1
+            and m.num_actual_tokens == 1
+            and m.seq_lens_cpu_upper_bound is not None
+            and not self.use_full_cuda_graph
+            and not self.use_replayssm
+            and int(m.query_start_loc_cpu[0]) == 0
+            and int(m.query_start_loc_cpu[1]) == 1
+            and int(m.seq_lens_cpu_upper_bound[0]) > 1
+        ):
+            if aligned_state_indices is not None:
+                state_table = block_table_tensor
+            elif self.vllm_config.cache_config.enable_prefix_caching:
+                seq_len = int(m.seq_lens[0])
+                start = max(0, (seq_len - 1) // self.kv_cache_spec.block_size)
+                state_table = m.block_table_tensor[:, start : start + 1]
+            else:
+                state_table = m.block_table_tensor
+            cached = getattr(self, "_single_decode_cache", None)
+            if cached is not None and cached[0] is m:
+                return cached[1]
+            meta = GDNAttentionMetadata(
+                num_prefills=0,
+                num_prefill_tokens=0,
+                num_decodes=1,
+                num_decode_tokens=1,
+                num_spec_decodes=0,
+                num_spec_decode_tokens=0,
+                num_actual_tokens=1,
+                non_spec_query_start_loc=query_start_loc,
+                non_spec_state_indices_tensor=state_table[:, 0],
+            )
+            self._single_decode_cache = (m, meta)
+            return meta
 
         uniform_spec_sequence_length = None
         spec_sequence_masks_cpu: torch.Tensor | None = None
