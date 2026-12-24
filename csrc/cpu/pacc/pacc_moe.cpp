@@ -14,7 +14,9 @@
 #include <tuple>
 
 #include <algorithm>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -167,39 +169,56 @@ inline float shared_gate_sigmoid(const uint16_t* x_row, const uint16_t* w,
   return sig;
 }
 
+inline void reduce_moe_shared_cols(const float* const* rows,
+                                   const float* weights, int64_t topk,
+                                   int64_t col, size_t vl,
+                                   const float* shared_row, float sig,
+                                   uint16_t* out) {
+  auto acc = __riscv_vfmv_v_f_f32m8(0.0f, vl);
+  for (int64_t slot = 0; slot < topk; ++slot) {
+    if (const float* src = rows[slot]) {
+      acc = __riscv_vfmacc_vf_f32m8(
+          acc, weights ? weights[slot] : 1.0f,
+          __riscv_vle32_v_f32m8(src + col, vl), vl);
+    }
+  }
+  const auto routed_u = __riscv_vreinterpret_v_bf16m4_u16m4(
+      __riscv_vfncvtbf16_f_f_w_bf16m4(acc, vl));
+  const auto shared_f = __riscv_vle32_v_f32m8(shared_row + col, vl);
+  const auto shared_u = __riscv_vreinterpret_v_bf16m4_u16m4(
+      __riscv_vfncvtbf16_f_f_w_bf16m4(shared_f, vl));
+  const auto shared_w = __riscv_vreinterpret_v_u32m8_f32m8(
+      __riscv_vsll_vx_u32m8(__riscv_vzext_vf2_u32m8(shared_u, vl), 16, vl));
+  const auto gated_u = __riscv_vreinterpret_v_bf16m4_u16m4(
+      __riscv_vfncvtbf16_f_f_w_bf16m4(
+          __riscv_vfmul_vf_f32m8(shared_w, sig, vl), vl));
+  const auto gated_w = __riscv_vreinterpret_v_u32m8_f32m8(
+      __riscv_vsll_vx_u32m8(__riscv_vzext_vf2_u32m8(gated_u, vl), 16, vl));
+  const auto routed_w = __riscv_vreinterpret_v_u32m8_f32m8(
+      __riscv_vsll_vx_u32m8(__riscv_vzext_vf2_u32m8(routed_u, vl), 16, vl));
+  const auto sum = __riscv_vfadd_vv_f32m8(routed_w, gated_w, vl);
+  const auto out_u = __riscv_vreinterpret_v_bf16m4_u16m4(
+      __riscv_vfncvtbf16_f_f_w_bf16m4(sum, vl));
+  __riscv_vse16_v_u16m4(out + col, out_u, vl);
+}
+
 inline void reduce_moe_with_shared_bf16(const float* const* rows,
                                         const float* weights, int64_t topk,
                                         int64_t hidden,
                                         const float* shared_row, float sig,
                                         uint16_t* out) {
-  for (int64_t col = 0; col < hidden;) {
+  const size_t vlmax = __riscv_vsetvlmax_e32m8();
+  int64_t col = 0;
+  for (; col + 2 * static_cast<int64_t>(vlmax) <= hidden;
+       col += 2 * static_cast<int64_t>(vlmax)) {
+    reduce_moe_shared_cols(rows, weights, topk, col, vlmax, shared_row, sig,
+                           out);
+    reduce_moe_shared_cols(rows, weights, topk, col + vlmax, vlmax,
+                           shared_row, sig, out);
+  }
+  for (; col < hidden;) {
     const size_t vl = __riscv_vsetvl_e32m8(static_cast<size_t>(hidden - col));
-    auto acc = __riscv_vfmv_v_f_f32m8(0.0f, vl);
-    for (int64_t slot = 0; slot < topk; ++slot) {
-      if (const float* src = rows[slot]) {
-        acc = __riscv_vfmacc_vf_f32m8(
-            acc, weights ? weights[slot] : 1.0f,
-            __riscv_vle32_v_f32m8(src + col, vl), vl);
-      }
-    }
-    const auto routed_u = __riscv_vreinterpret_v_bf16m4_u16m4(
-        __riscv_vfncvtbf16_f_f_w_bf16m4(acc, vl));
-    const auto shared_f = __riscv_vle32_v_f32m8(shared_row + col, vl);
-    const auto shared_u = __riscv_vreinterpret_v_bf16m4_u16m4(
-        __riscv_vfncvtbf16_f_f_w_bf16m4(shared_f, vl));
-    const auto shared_w = __riscv_vreinterpret_v_u32m8_f32m8(
-        __riscv_vsll_vx_u32m8(__riscv_vzext_vf2_u32m8(shared_u, vl), 16, vl));
-    const auto gated_u = __riscv_vreinterpret_v_bf16m4_u16m4(
-        __riscv_vfncvtbf16_f_f_w_bf16m4(
-            __riscv_vfmul_vf_f32m8(shared_w, sig, vl), vl));
-    const auto gated_w = __riscv_vreinterpret_v_u32m8_f32m8(
-        __riscv_vsll_vx_u32m8(__riscv_vzext_vf2_u32m8(gated_u, vl), 16, vl));
-    const auto routed_w = __riscv_vreinterpret_v_u32m8_f32m8(
-        __riscv_vsll_vx_u32m8(__riscv_vzext_vf2_u32m8(routed_u, vl), 16, vl));
-    const auto sum = __riscv_vfadd_vv_f32m8(routed_w, gated_w, vl);
-    const auto out_u = __riscv_vreinterpret_v_bf16m4_u16m4(
-        __riscv_vfncvtbf16_f_f_w_bf16m4(sum, vl));
-    __riscv_vse16_v_u16m4(out + col, out_u, vl);
+    reduce_moe_shared_cols(rows, weights, topk, col, vl, shared_row, sig, out);
     col += static_cast<int64_t>(vl);
   }
 }
@@ -217,6 +236,124 @@ inline bool moe_timing_enabled() {
     return value != nullptr && std::atoi(value) != 0;
   }();
   return enabled;
+}
+
+class GatherLane {
+ public:
+  GatherLane() : thread_([this] { loop(); }) {}
+
+  ~GatherLane() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+      ++generation_;
+    }
+    cv_work_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  void start(const uint16_t* x_ptr, const int64_t* pair_token, int64_t hidden,
+             int64_t e, int64_t p0, int64_t npairs, int64_t row_start,
+             uint16_t* dst, bool timing) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      job_ = Job{x_ptr, pair_token, hidden, e, p0, npairs, row_start, dst,
+                 timing};
+      ++generation_;
+    }
+    cv_work_.notify_one();
+  }
+
+  long long wait() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_done_.wait(lock, [&] { return completed_ == generation_; });
+    return elapsed_ns_;
+  }
+
+ private:
+  struct Job {
+    const uint16_t* x_ptr = nullptr;
+    const int64_t* pair_token = nullptr;
+    int64_t hidden = 0;
+    int64_t e = 0;
+    int64_t p0 = 0;
+    int64_t npairs = 0;
+    int64_t row_start = 0;
+    uint16_t* dst = nullptr;
+    bool timing = false;
+  };
+
+  void loop() {
+    std::array<const uint16_t*, 64> row_ptrs;
+    size_t seen = 0;
+    for (;;) {
+      Job job;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_work_.wait(lock, [&] { return stop_ || generation_ != seen; });
+        if (stop_) return;
+        seen = generation_;
+        job = job_;
+      }
+      const double t0 = job.timing ? moe_now_us() : 0.0;
+      for (int64_t m0 = 0; m0 < job.npairs; m0 += 64) {
+        const int64_t nrow = std::min<int64_t>(64, job.npairs - m0);
+        if (job.e < 0) {
+          for (int64_t r = 0; r < nrow; ++r) {
+            row_ptrs[r] =
+                job.x_ptr + (job.row_start + m0 + r) * job.hidden;
+          }
+        } else {
+          for (int64_t r = 0; r < nrow; ++r) {
+            const int64_t tok = job.pair_token[job.p0 + m0 + r];
+            row_ptrs[r] = job.x_ptr + tok * job.hidden;
+          }
+        }
+        pacc_gather_transpose_e16_zve32x(
+            static_cast<size_t>(nrow), static_cast<size_t>(job.hidden),
+            row_ptrs.data(),
+            job.dst + static_cast<size_t>(m0 / 64) * job.hidden * 64, 64);
+      }
+      const long long ns =
+          job.timing ? static_cast<long long>((moe_now_us() - t0) * 1000.0)
+                     : 0;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        elapsed_ns_ = ns;
+        completed_ = seen;
+      }
+      cv_done_.notify_one();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_work_;
+  std::condition_variable cv_done_;
+  std::thread thread_;
+  Job job_;
+  size_t generation_ = 0;
+  size_t completed_ = 0;
+  long long elapsed_ns_ = 0;
+  bool stop_ = false;
+};
+
+GatherLane* gather_lane(int lane) {
+  static std::array<GatherLane, 4> lanes;
+  return &lanes[lane];
+}
+
+bool moe_host_helper_enabled() {
+  const char* value = std::getenv("VLLM_PACC_MOE_HOST_HELPER");
+  return value == nullptr || std::atoi(value) != 0;
+}
+
+int64_t moe_helper_min_tokens() {
+  const char* value = std::getenv("VLLM_PACC_MOE_HELPER_MIN_TOKENS");
+  if (value == nullptr) return 1024;
+  const int64_t parsed = std::atoll(value);
+  return parsed >= 0 ? parsed : 1024;
 }
 
 }  // namespace
@@ -362,10 +499,12 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
     ensure_tensor(ws.act, tokens * inter, dtype, xc.options());
   }
 
-  int64_t device_rows = 15;
-  if (const char* v = std::getenv("VLLM_PACC_MOE_DEVICE_ROWS")) {
-    device_rows = std::max<int64_t>(1, std::atoll(v));
-  }
+  const int64_t device_rows = []() -> int64_t {
+    const char* value = std::getenv("VLLM_PACC_MOE_DEVICE_ROWS");
+    if (value == nullptr) return 24;
+    const int64_t parsed = std::atoll(value);
+    return parsed > 0 ? parsed : 24;
+  }();
 
   std::vector<int64_t>& device_experts = ws.device_experts;
   std::vector<int64_t>& local_experts = ws.local_experts;
@@ -525,6 +664,14 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
   bool local_done = false;
   std::unique_lock<std::mutex> call_lock;
   float* device_down = nullptr;
+  bool shared_device = false;
+  int64_t shared_offset = 0;
+  int64_t shared_tasks = 0;
+  const int64_t shared_block = 128;
+  const char* skip_flag = std::getenv("VLLM_PACC_MOE_SKIP_HOST");
+  const int skip_host = skip_flag ? std::atoi(skip_flag) : 0;
+  const bool use_host_helper = moe_host_helper_enabled() && skip_host == 0 &&
+                               tokens >= moe_helper_min_tokens();
   std::vector<int64_t>& device_offsets = ws.device_offsets;
   const int cpu_threads = std::max(1, omp_get_max_threads());
   std::atomic<long long> worker_wait_ns{0};
@@ -541,6 +688,9 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
     int64_t max_rows = 0;
     for (int64_t e : device_experts) {
       max_rows = std::max(max_rows, counts[e]);
+    }
+    if (shared != nullptr) {
+      max_rows = std::max(max_rows, std::min<int64_t>(tokens, 128));
     }
 
     const int64_t padded_rows = (max_rows + 63) / 64 * 64;
@@ -567,6 +717,12 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
           break;
         }
       }
+      if (reserved && skip_host) {
+        for (int lane = 0; lane < workers; ++lane) {
+          if (scratch[lane].a) std::memset(scratch[lane].a, 0, a_reserve_bytes);
+          if (scratch[lane].c) std::memset(scratch[lane].c, 0, c_reserve_bytes);
+        }
+      }
       if (reserved) {
         int64_t device_output_rows = 0;
         const char* direct = std::getenv("VLLM_PACC_MOE_DIRECT_W2");
@@ -576,8 +732,19 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
             device_offsets[e] = device_output_rows;
             device_output_rows += counts[e];
           }
+          if (shared != nullptr) {
+            shared_device = true;
+            shared_tasks = (tokens + shared_block - 1) / shared_block;
+            shared_offset = device_output_rows;
+            device_output_rows += tokens;
+          }
           device_down = runtime->reserve_moe_output(
               static_cast<size_t>(device_output_rows) * hidden * sizeof(float));
+          if (!device_down) {
+            shared_device = false;
+            shared_tasks = 0;
+            shared_offset = 0;
+          }
         }
         std::atomic<int64_t> next{0};
         auto run_device_worker = [&](int w) {
@@ -698,15 +865,29 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
             const void* w13 = nullptr;
             const void* w2 = nullptr;
             float* out = nullptr;
+            int64_t row_start = 0;
           };
           bool task_error = false;
+          const int64_t routed_tasks =
+              static_cast<int64_t>(device_experts.size());
+          const int64_t total_tasks =
+              routed_tasks + (shared_device ? shared_tasks : 0);
           auto fetch_task = [&]() -> TaskInfo {
             while (!ctx.quarantined.load(std::memory_order_relaxed)) {
-              const int64_t ei = next.fetch_add(1, std::memory_order_relaxed);
-              if (ei >= static_cast<int64_t>(device_experts.size())) {
+              const int64_t idx = next.fetch_add(1, std::memory_order_relaxed);
+              if (idx >= total_tasks) {
                 return {};
               }
-              const int64_t e = device_experts[ei];
+              if (idx >= routed_tasks) {
+                const int64_t si = idx - routed_tasks;
+                const int64_t row0 = si * shared_block;
+                if (row0 >= tokens) continue;
+                const int64_t npairs =
+                    std::min<int64_t>(shared_block, tokens - row0);
+                return {true, -1, 0, npairs, shared->gu, shared->down,
+                        device_down + (shared_offset + row0) * hidden, row0};
+              }
+              const int64_t e = device_experts[idx];
               const int64_t p0 = offsets[e];
               const int64_t npairs = offsets[e + 1] - p0;
               if (npairs <= 0) continue;
@@ -717,17 +898,24 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
                 return {};
               }
               return {true, e, p0, npairs, w13_opt->weight, w2_opt->weight,
-                      device_down + device_offsets[e] * hidden};
+                      device_down + device_offsets[e] * hidden, 0};
             }
             return {};
           };
           auto gather_task = [&](const TaskInfo& t, uint16_t* dst) {
+            if (skip_host & 1) return;
             const double h0 = moe_timing ? moe_now_us() : 0.0;
             for (int64_t m0 = 0; m0 < t.npairs; m0 += 64) {
               const int64_t nrow = std::min<int64_t>(64, t.npairs - m0);
-              for (int64_t r = 0; r < nrow; ++r) {
-                const int64_t tok = pair_token[t.p0 + m0 + r];
-                row_ptrs[r] = x_ptr + tok * hidden;
+              if (t.e < 0) {
+                for (int64_t r = 0; r < nrow; ++r) {
+                  row_ptrs[r] = x_ptr + (t.row_start + m0 + r) * hidden;
+                }
+              } else {
+                for (int64_t r = 0; r < nrow; ++r) {
+                  const int64_t tok = pair_token[t.p0 + m0 + r];
+                  row_ptrs[r] = x_ptr + tok * hidden;
+                }
               }
               pacc_gather_transpose_e16_zve32x(
                   static_cast<size_t>(nrow), static_cast<size_t>(hidden),
@@ -741,6 +929,7 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
           };
           auto run_swiglu = [&](const TaskInfo& t, const float* src,
                                 uint16_t* dst) {
+            if (skip_host & 2) return;
             const double h0 = moe_timing ? moe_now_us() : 0.0;
             for (int64_t m0 = 0; m0 < t.npairs; m0 += 64) {
               const int64_t nrow = std::min<int64_t>(64, t.npairs - m0);
@@ -796,6 +985,27 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
             return ok;
           };
 
+          GatherLane* const helper =
+              use_host_helper ? gather_lane(w) : nullptr;
+          bool gather_pending = false;
+          auto start_gather = [&](const TaskInfo& t, uint16_t* dst) {
+            if (!helper) {
+              gather_task(t, dst);
+              return;
+            }
+            helper->start(x_ptr, pair_token.data(), hidden, t.e, t.p0,
+                          t.npairs, t.row_start, dst, moe_timing);
+            gather_pending = true;
+          };
+          auto finish_gather = [&]() {
+            if (!gather_pending) return;
+            const long long ns = helper->wait();
+            gather_pending = false;
+            if (moe_timing) {
+              worker_host_ns.fetch_add(ns, std::memory_order_relaxed);
+            }
+          };
+
           TaskInfo cur = fetch_task();
           if (!cur.valid) return !task_error;
           int cur_slot = 0;
@@ -803,26 +1013,40 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
           if (!launch_w13(cur, cur_slot, &h13[cur_slot])) return false;
           TaskInfo nxt = fetch_task();
           bool has_next = nxt.valid;
-          if (has_next) gather_task(nxt, a13_ptr(cur_slot ^ 1));
-          if (!wait_handle(h13[cur_slot])) return false;
+          if (has_next) start_gather(nxt, a13_ptr(cur_slot ^ 1));
+          if (!wait_handle(h13[cur_slot])) {
+            finish_gather();
+            return false;
+          }
 
           while (true) {
             const int next_slot = cur_slot ^ 1;
             if (has_next) {
-              if (!launch_w13(nxt, next_slot, &h13[next_slot])) return false;
+              finish_gather();
+              if (!launch_w13(nxt, next_slot, &h13[next_slot])) {
+                return false;
+              }
             }
-            run_swiglu(cur, c13_ptr(cur_slot), a2_ptr(cur_slot));
-            if (!launch_w2(cur, cur_slot, &h2[cur_slot])) return false;
-
             TaskInfo third = fetch_task();
             const bool has_third = third.valid;
-            if (has_third) gather_task(third, a13_ptr(cur_slot));
+            if (has_third) start_gather(third, a13_ptr(cur_slot));
+            run_swiglu(cur, c13_ptr(cur_slot), a2_ptr(cur_slot));
+            if (!launch_w2(cur, cur_slot, &h2[cur_slot])) {
+              finish_gather();
+              return false;
+            }
 
             if (has_next) {
-              if (!wait_handle(h13[next_slot])) return false;
+              if (!wait_handle(h13[next_slot])) {
+                finish_gather();
+                return false;
+              }
             }
             if (!has_next) {
-              if (!wait_handle(h2[cur_slot])) return false;
+              if (!wait_handle(h2[cur_slot])) {
+                finish_gather();
+                return false;
+              }
               break;
             }
             cur = nxt;
@@ -830,6 +1054,7 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
             nxt = third;
             has_next = has_third;
           }
+          finish_gather();
           return !task_error;
         };
         static const bool overlap = [] {
@@ -838,11 +1063,15 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
         }();
         DeviceRuntime::HostWork host_work;
         const bool have_local = !local_experts.empty();
-        if (overlap && (have_local || shared != nullptr)) {
+        const bool host_shared = shared != nullptr && !shared_device;
+        if (overlap && (have_local || host_shared)) {
           host_work = [&] {
-            const int host_threads = std::max(1, cpu_threads - workers);
+            const int helper_threads =
+                (use_host_helper && workers > 0) ? 4 : 0;
+            const int host_threads =
+                std::max(1, cpu_threads - workers - helper_threads);
             if (have_local) run_local(local_experts, host_threads);
-            run_shared(host_threads);
+            if (host_shared) run_shared(host_threads);
             local_done = true;
           };
         }
@@ -851,10 +1080,15 @@ void run_moe_impl(const at::Tensor& x, int64_t handle,
         if (moe_timing) phase_run_us = moe_now_us() - r0;
         if (!completed) {
           device_down = nullptr;
+          shared_device = false;
           for (int64_t e : device_experts) {
             record(Stat::moe_recomputed_rows, counts[e]);
           }
         } else if (device_down) {
+          if (shared_device) {
+            shared_down_ptr = device_down + shared_offset * hidden;
+            shared_done = true;
+          }
           record(Stat::moe_direct_rows, device_output_rows);
         }
       }

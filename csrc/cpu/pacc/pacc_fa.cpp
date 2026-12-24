@@ -28,7 +28,7 @@ constexpr int64_t kMaxQ = 1024;
 constexpr int64_t kMaxKV = 1024;
 constexpr int64_t kTile = 64;
 constexpr int64_t kCacheLineF32 = 16;
-constexpr int64_t kMaxSeq = 8192;
+constexpr int64_t kMaxSeq = 262144;
 // Must match run_fa_gemm_v3's per-slot scratch stride calculation.
 constexpr int64_t kWdataStrideFloats =
     kMaxQ * kHeadDim + 2 * kMaxQ * kMaxKV + kMaxQ * kHeadDim +

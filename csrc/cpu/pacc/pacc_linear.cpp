@@ -14,6 +14,12 @@
 #include <vector>
 
 #include <ATen/Parallel.h>
+#include <cfenv>
+#include <torch/library.h>
+#if defined(__riscv_v)
+#include <riscv_vector.h>
+#endif
+#include "cpu/riscv/sigmoid_gate_bf16.h"
 
 #include "cpu/riscv/packed_bf16.h"
 #include "local_pack/mat_mul.h"
@@ -187,8 +193,62 @@ std::array<DeviceShard, 4> choose_device_shards(int64_t m, int64_t n,
   return shards;
 }
 
+struct GatePackParams {
+  const uint16_t* x = nullptr;
+  const uint16_t* gate = nullptr;
+  int64_t gate_stride0 = 0;
+  int64_t gate_stride1 = 0;
+  int64_t head_dim = 0;
+};
+
+const uint16_t* bf16_sigmoid_bits() {
+  static const auto table = at::sigmoid(
+      at::arange(65536, at::TensorOptions().device(at::kCPU).dtype(at::kInt))
+          .to(at::kShort)
+          .view(at::kBFloat16));
+  return reinterpret_cast<const uint16_t*>(
+      table.const_data_ptr<at::BFloat16>());
+}
+
+#if defined(__riscv_v)
+void pack_gate_activation(const GatePackParams& p, int64_t m, int64_t k,
+                          void* a_ptr, int cpu_threads) {
+  constexpr int64_t chunk = 256;
+  const int64_t head_dim = p.head_dim;
+  const int64_t k_blocks = div_up(k, chunk);
+  const int64_t a_tiles = div_up(m, 64);
+  const int64_t jobs = a_tiles * k_blocks;
+  const auto* lut = bf16_sigmoid_bits();
+  auto* a = static_cast<uint16_t*>(a_ptr);
+#pragma omp parallel for num_threads(cpu_threads) if (jobs > 1)
+  for (int64_t j = 0; j < jobs; ++j) {
+    const int64_t row = j / k_blocks * 64;
+    const int64_t col = j % k_blocks * chunk;
+    const int64_t rows = std::min<int64_t>(64, m - row);
+    const int64_t cols = std::min(chunk, k - col);
+    thread_local std::vector<uint16_t> tmp;
+    tmp.resize(static_cast<size_t>(rows * cols));
+    for (int64_t r = 0; r < rows; ++r) {
+      const auto* xr = p.x + (row + r) * k + col;
+      const int64_t gate_row = (row + r) * p.gate_stride0;
+      for (int64_t d0 = 0; d0 < cols; d0 += head_dim) {
+        const int64_t head = (col + d0) / head_dim;
+        const uint16_t* g = p.gate + gate_row + head * p.gate_stride1;
+        vllm::riscv::sigmoid_gate_bf16_row(
+            reinterpret_cast<const __bf16*>(xr + d0), g, lut,
+            reinterpret_cast<__bf16*>(tmp.data() + r * cols + d0),
+            head_dim);
+      }
+    }
+    vllm::riscv::pack_bf16_tile(
+        tmp.data(), cols, rows, cols, a + (row * k + col * 64));
+  }
+}
+#endif
+
 bool try_device(const at::Tensor& x, const Layer& layer, int64_t m,
-                vllm::riscv::Bias bias, at::Tensor& out) {
+                vllm::riscv::Bias bias, at::Tensor& out,
+                const GatePackParams* gp = nullptr) {
   if (layer.dtype == at::kHalf) {
     return false;
   }
@@ -232,8 +292,14 @@ bool try_device(const at::Tensor& x, const Layer& layer, int64_t m,
       runtime->reserve_dense(a_bytes, c_elems * sizeof(float));
   if (!c_ptr) return false;
 
-  const int cpu_threads = std::max(1, at::get_num_threads() - count);
-  if (layer.dtype == at::kBFloat16) {
+  const int cpu_threads = std::max(1, at::get_num_threads());
+  if (layer.dtype == at::kBFloat16 && gp != nullptr) {
+#if defined(__riscv_v)
+    pack_gate_activation(*gp, m, k, a_ptr, cpu_threads);
+#else
+    return false;
+#endif
+  } else if (layer.dtype == at::kBFloat16) {
     constexpr int64_t chunk = 256;
     const int64_t k_blocks = div_up(k, chunk);
     const int64_t jobs = a_tiles * k_blocks;
@@ -341,6 +407,47 @@ bool try_packed_bf16(const at::Tensor& x, const at::Tensor& weight, int64_t n,
   return completed;
 }
 
+bool try_packed_bf16_gated(const at::Tensor& x, const at::Tensor& gate,
+                            const at::Tensor& weight, int64_t n,
+                            at::Tensor& out) {
+#if !defined(__riscv_v)
+  return false;
+#else
+  if (x.dim() != 2 || gate.dim() != 3 || x.size(0) != gate.size(0) ||
+      x.size(1) != gate.size(1) * gate.size(2) ||
+      x.scalar_type() != at::kBFloat16 ||
+      gate.scalar_type() != at::kBFloat16 ||
+      weight.scalar_type() != at::kBFloat16 ||
+      out.scalar_type() != at::kBFloat16 || !x.is_cpu() || !gate.is_cpu() ||
+      !weight.is_cpu() || !out.is_cpu() || !x.is_contiguous() ||
+      gate.stride(2) != 1 || !weight.is_contiguous() || !out.is_contiguous() ||
+      weight.dim() != 3 || n <= 0 || out.dim() != 2 ||
+      out.size(0) != x.size(0) || out.size(1) != n || gate.size(2) <= 0 ||
+      256 % gate.size(2) != 0 || x.size(1) % 256 != 0 ||
+      std::fegetround() != FE_TONEAREST) {
+    return false;
+  }
+  const int64_t m = x.size(0);
+  const int64_t k = x.size(1);
+  if (m < local_threshold() || k > INT_MAX || n > INT_MAX || m > INT_MAX) {
+    return false;
+  }
+  Layer layer;
+  layer.weight = weight.data_ptr();
+  layer.n = n;
+  layer.k = k;
+  layer.itemsize = sizeof(uint16_t);
+  layer.dtype = at::kBFloat16;
+  GatePackParams gp;
+  gp.x = reinterpret_cast<const uint16_t*>(x.const_data_ptr());
+  gp.gate = reinterpret_cast<const uint16_t*>(gate.const_data_ptr());
+  gp.gate_stride0 = gate.stride(0);
+  gp.gate_stride1 = gate.stride(1);
+  gp.head_dim = gate.size(2);
+  return try_device(x, layer, m, {nullptr, nullptr}, out, &gp);
+#endif
+}
+
 void run_linear(const at::Tensor& x, int64_t handle,
                 const std::optional<at::Tensor>& bias, at::Tensor& out) {
   std::shared_lock weight_lease(context().weight_mutex);
@@ -377,3 +484,11 @@ void run_linear(const at::Tensor& x, int64_t handle,
 }
 
 }  // namespace vllm_pacc
+
+TORCH_LIBRARY_FRAGMENT(_C, pacc_linear_gated_ops) {
+  pacc_linear_gated_ops.def(
+      "pacc_linear_gated_bf16(Tensor x, Tensor gate, Tensor packed, int n, "
+      "Tensor(a!) out) -> bool");
+  pacc_linear_gated_ops.impl("pacc_linear_gated_bf16", c10::DispatchKey::CPU,
+                             &vllm_pacc::try_packed_bf16_gated);
+}
