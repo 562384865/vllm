@@ -388,6 +388,14 @@ class IrOp:
         first_line = self._docstring.split("\n")[0].strip()
         return f"IrOp('{self.name}') - {first_line}"
 
+    def is_preferred_eager_provider(self, provider: str) -> bool:
+        """Whether eager dispatch would check this provider first."""
+        return (
+            not _ENABLE_TORCH_WRAP
+            and bool(self._priority_impls)
+            and self._priority_impls[0].provider == provider
+        )
+
     def get_priority(self) -> list[str]:
         """Get the current dispatch priority for implementations for this op."""
         return [p.provider for p in self._priority_impls]

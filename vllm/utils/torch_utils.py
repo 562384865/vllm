@@ -941,7 +941,12 @@ _USE_LAYERNAME = envs.VLLM_USE_LAYERNAME
 if HAS_CUSTOM_CLASS:
     from torch._custom_class_base import CustomClassBase
 else:
-    from torch._opaque_base import OpaqueBase as CustomClassBase
+    try:
+        from torch._opaque_base import OpaqueBase as CustomClassBase
+    except ImportError:
+
+        class CustomClassBase:  # type: ignore[no-redef]
+            pass
 
 
 class LayerName(CustomClassBase):  # type: ignore[misc]
@@ -971,9 +976,12 @@ if HAS_CUSTOM_CLASS:
 
     register_custom_class(LayerName, typ="constant", hoist=True)
 else:
-    from torch._library.opaque_object import register_opaque_type
+    try:
+        from torch._library.opaque_object import register_opaque_type
 
-    register_opaque_type(LayerName, typ="value", hoist=True)
+        register_opaque_type(LayerName, typ="value", hoist=True)
+    except ImportError:
+        pass
 
 # With VLLM_USE_LAYERNAME enabled, custom op layer_name parameters use
 # LayerName; otherwise they remain plain str.

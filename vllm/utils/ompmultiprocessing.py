@@ -102,6 +102,10 @@ class OMPProcessManager:
             # likes '0 1 2 ...'
             cpu_list_str = " ".join(cpu_list)
             envs_dict["GOMP_CPU_AFFINITY"] = cpu_list_str
+        elif current_platform.get_cpu_architecture() == CpuArchEnum.RISCV:
+            # One place per CPU keeps the OpenMP team on distinct cores.
+            envs_dict["OMP_PLACES"] = ",".join(f"{{{cpu}}}" for cpu in cpu_list)
+            envs_dict["OMP_PROC_BIND"] = "close"
         else:
             # set OMP envs
             # likes '{0,1,2,...}'

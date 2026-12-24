@@ -3,7 +3,7 @@
 import gc
 import time
 from collections.abc import Iterable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from typing import Any, NamedTuple
 
@@ -32,6 +32,7 @@ from vllm.model_executor.offloader import (
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import MultiModalBudget
+from vllm.pacc.plan import ForwardPlan, use_forward_plan
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
@@ -1137,6 +1138,11 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             num_tokens=input_batch.num_tokens_after_padding,
             num_active_loras=num_active_loras,
         )
+        pacc_step = (
+            use_forward_plan(ForwardPlan.from_batch(input_batch))
+            if envs.VLLM_PACC and not dummy_run
+            else nullcontext()
+        )
         with set_forward_context(
             attn_metadata,
             self.vllm_config,
@@ -1146,7 +1152,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             slot_mapping=slot_mappings_by_layer,
             skip_compiled=skip_compiled,
             is_padding=input_batch.is_padding,
-        ):
+        ), pacc_step:
             self.kv_connector.pre_forward(scheduler_output, input_batch)
             model_output = self.model(**model_inputs)
         self.kv_connector.finish_forward()

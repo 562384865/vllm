@@ -718,6 +718,23 @@ class CpuPlatform(Platform):
             except ImportError as e:
                 logger.warning_once("Failed to import from vllm._C: %s", repr(e))
 
+        if cls.get_cpu_architecture() == CpuArchEnum.RISCV:
+            from vllm.pacc import register_cpu_backends
+
+            register_cpu_backends()
+
+    @classmethod
+    def get_default_ir_op_priority(cls, vllm_config):
+        if cls.get_cpu_architecture() == CpuArchEnum.RISCV:
+            from vllm.config.kernel import IrOpPriorityConfig
+
+            return IrOpPriorityConfig.with_default(
+                ["native"],
+                rms_norm=["vllm_c", "native"],
+                fused_add_rms_norm=["vllm_c", "native"],
+            )
+        return super().get_default_ir_op_priority(vllm_config)
+
     @classmethod
     def register_triton_kernel_overrides(cls) -> None:
         """Tune core Triton kernels for Triton-CPU."""

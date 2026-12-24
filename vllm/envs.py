@@ -54,6 +54,21 @@ if TYPE_CHECKING:
     VLLM_CPU_NUM_OF_RESERVED_CPU: int | None = None
     VLLM_CPU_CI_ENV: bool = False
     VLLM_CPU_ATTN_SPLIT_KV: bool = True
+    VLLM_CPU_GEMM_BACKEND: str = "auto"
+    VLLM_CPU_GEMM_BACKEND_STRICT: bool = False
+    VLLM_PACC: bool = False
+    VLLM_PACC_DEVICE_COUNT: int = 4
+    VLLM_PACC_DEVICE_BIND: bool = False
+    VLLM_PACC_MOE: bool = False
+    VLLM_PACC_MOE_OVERLAP: bool = False
+    VLLM_PACC_MOE_DIRECT_W2: bool = False
+    VLLM_PACC_STATS: bool = False
+    VLLM_PACC_FA: bool = False
+    VLLM_PACC_M_THRESHOLD: int = 128
+    VLLM_PACC_MOE_MIN_TOKENS: int = 1024
+    VLLM_PACC_MOE_DEVICE_ROWS: int = 15
+    VLLM_PACC_WEIGHT_BUDGET_GB: float = 0.0
+    VLLM_PACC_STRICT: bool = False
     VLLM_ZENTORCH_WEIGHT_PREPACK: bool = True
     VLLM_CPU_INT4_W4A8: bool = True
     VLLM_XLA_CACHE_PATH: str = os.path.join(VLLM_CACHE_ROOT, "xla_cache")
@@ -179,6 +194,12 @@ if TYPE_CHECKING:
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
+    VLLM_CPU_FFN_SINGLE_TOKEN: bool = False
+    VLLM_RVV_CONV1D: bool = True
+    VLLM_RVV_GDN_DECODE: bool = False
+    VLLM_RVV_QWEN35_LAYER_DECODE: bool = False
+    VLLM_RVV_QWEN35_NATIVE_DECODE: bool = False
+    VLLM_RVV_FFN_SHARED_TEAM: bool = False
     VLLM_USE_RUST_FRONTEND: bool = False
     VLLM_USE_RUST_BENCH: bool = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
@@ -932,6 +953,74 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_CPU_ATTN_SPLIT_KV": lambda: bool(
         int(os.getenv("VLLM_CPU_ATTN_SPLIT_KV", "1"))
     ),
+    # (CPU backend only) comma-separated CPU GEMM backend priority override,
+    # e.g. "pacc,rvv,torch" or "auto".
+    "VLLM_CPU_GEMM_BACKEND": lambda: os.getenv("VLLM_CPU_GEMM_BACKEND", "auto"),
+    # (CPU backend only) fail instead of falling back when an explicitly
+    # requested CPU GEMM backend is unavailable.
+    "VLLM_CPU_GEMM_BACKEND_STRICT": lambda: bool(
+        int(os.getenv("VLLM_CPU_GEMM_BACKEND_STRICT", "0"))
+    ),
+    # (CPU backend only) enable the PACC matrix-offload backend.
+    "VLLM_PACC": lambda: bool(int(os.getenv("VLLM_PACC", "0"))),
+    # (CPU backend only) number of PACC endpoints to open, 1..4.
+    "VLLM_PACC_DEVICE_COUNT": lambda: int(os.getenv("VLLM_PACC_DEVICE_COUNT", "4")),
+    # (CPU backend only) bind PACC submitters to the last OpenMP places.
+    "VLLM_PACC_DEVICE_BIND": lambda: bool(int(os.getenv("VLLM_PACC_DEVICE_BIND", "0"))),
+    # (RISC-V CPU only) use the M=1 outer BF16 GEMM; set 0 for the generic path.
+    "VLLM_RVV_OUTER_M1": lambda: bool(int(os.getenv("VLLM_RVV_OUTER_M1", "1"))),
+    # Width-4 BF16 GDN convolution on RVV. Set 0 for the reference CPU path.
+    "VLLM_RVV_CONV1D": lambda: bool(int(os.getenv("VLLM_RVV_CONV1D", "1"))),
+    # Experimental single-token GDN recurrence with FP32 cache on RISC-V.
+    "VLLM_RVV_GDN_DECODE": lambda: bool(int(os.getenv("VLLM_RVV_GDN_DECODE", "0"))),
+    # (RISC-V CPU only) direct dispatch for Qwen3.5 MoE single-token Decode.
+    "VLLM_RVV_QWEN35_LAYER_DECODE": lambda: bool(
+        int(os.getenv("VLLM_RVV_QWEN35_LAYER_DECODE", "0"))
+    ),
+    # (RISC-V CPU only) use the native BF16 Qwen3.5 MoE Decode step.
+    "VLLM_RVV_QWEN35_NATIVE_DECODE": lambda: bool(
+        int(os.getenv("VLLM_RVV_QWEN35_NATIVE_DECODE", "0"))
+    ),
+    "VLLM_RVV_FFN_SHARED_TEAM": lambda: bool(
+        int(os.getenv("VLLM_RVV_FFN_SHARED_TEAM", "0"))
+    ),
+    # (RISC-V CPU only) fused single-token MoE path; set 0 for the generic path.
+    "VLLM_CPU_MOE_SINGLE_TOKEN": lambda: bool(
+        int(os.getenv("VLLM_CPU_MOE_SINGLE_TOKEN", "1"))
+    ),
+    # (RISC-V CPU only) fused router+topk+shared+routed single-token FFN.
+    "VLLM_CPU_FFN_SINGLE_TOKEN": lambda: bool(
+        int(os.getenv("VLLM_CPU_FFN_SINGLE_TOKEN", "0"))
+    ),
+    # (CPU backend only) enable PACC for CPU MoE expert GEMMs.
+    "VLLM_PACC_MOE": lambda: bool(int(os.getenv("VLLM_PACC_MOE", "0"))),
+    "VLLM_PACC_MOE_OVERLAP": lambda: bool(
+        int(os.getenv("VLLM_PACC_MOE_OVERLAP", "0"))
+    ),
+    "VLLM_PACC_MOE_DIRECT_W2": lambda: bool(
+        int(os.getenv("VLLM_PACC_MOE_DIRECT_W2", "0"))
+    ),
+    "VLLM_PACC_STATS": lambda: bool(int(os.getenv("VLLM_PACC_STATS", "0"))),
+    # (CPU backend only) experimental PACC FlashAttention backend. Disabled
+    # until the FA tiling/mask mapping is validated on b2p02.
+    "VLLM_PACC_FA": lambda: bool(int(os.getenv("VLLM_PACC_FA", "1"))),
+    # Minimum M for the PACC device path; smaller GEMMs use the local path.
+    "VLLM_PACC_M_THRESHOLD": lambda: int(os.getenv("VLLM_PACC_M_THRESHOLD", "128")),
+    # Minimum token count for the PACC MoE path; smaller batches use the
+    # regular CPU fused MoE kernel.
+    "VLLM_PACC_MOE_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_PACC_MOE_MIN_TOKENS", "1024")
+    ),
+    # Minimum routed rows per expert for device execution within PACC MoE.
+    "VLLM_PACC_MOE_DEVICE_ROWS": lambda: max(
+        1, int(os.getenv("VLLM_PACC_MOE_DEVICE_ROWS", "15"))
+    ),
+    # CMA weight budget in GiB; 0 means use the pool minus scratch headroom.
+    "VLLM_PACC_WEIGHT_BUDGET_GB": lambda: float(
+        os.getenv("VLLM_PACC_WEIGHT_BUDGET_GB", "0")
+    ),
+    # Fail model loading if a PACC candidate layer cannot be bound.
+    "VLLM_PACC_STRICT": lambda: bool(int(os.getenv("VLLM_PACC_STRICT", "0"))),
     # (Zen CPU backend) eagerly prepack weights into ZenDNN blocked layout
     # at model load time. Eliminates per-inference layout conversion overhead.
     "VLLM_ZENTORCH_WEIGHT_PREPACK": lambda: bool(

@@ -824,100 +824,41 @@ def dispatch_cpu_unquantized_gemm(
             # and unsupported-layout fallbacks can still use ordinary weights.
             layer._cpu_unpacked_conv_weight = unpacked
             layer.weight.data = cpu_ops.causal_conv1d_weight_pack(unpacked)
+        elif (
+            is_causal_conv1d_weight
+            and hasattr(torch.ops._C, "riscv_causal_conv1d")
+            and envs.VLLM_RVV_CONV1D
+        ):
+            # Share the RVV linear packer. Keep the original for wide caches.
+            layer._rvv_conv_weight, _ = torch.ops._C.riscv_pack_bf16_weight(
+                layer.weight.squeeze(1), False
+            )
         return
 
     N, K = layer.weight.size()
     dtype = layer.weight.dtype
 
-    # Zen CPU path: zentorch_linear_unary with optional eager weight prepacking.
-    if current_platform.is_zen_cpu() and hasattr(
-        torch.ops.zentorch, "zentorch_linear_unary"
-    ):
-        zen_weight = layer.weight.detach()
-        is_prepacked = False
-
-        if envs.VLLM_ZENTORCH_WEIGHT_PREPACK and hasattr(
-            torch.ops.zentorch, "zentorch_weight_prepack_for_linear"
-        ):
-            zen_weight = torch.ops.zentorch.zentorch_weight_prepack_for_linear(
-                zen_weight
-            )
-            is_prepacked = True
-
-        layer.cpu_linear = lambda x, weight, bias, _p=is_prepacked: (
-            torch.ops.zentorch.zentorch_linear_unary(
-                x, zen_weight, bias, is_weight_prepacked=_p
-            )
-        )
-        if remove_weight:
-            layer.weight = torch.nn.Parameter(
-                torch.empty(0, dtype=dtype, device=layer.weight.device),
-                requires_grad=False,
-            )
-        logger.debug_once(
-            "CPU unquantized GEMM dispatch: using zentorch_linear_unary (prepacked=%s)",
-            is_prepacked,
-        )
-        return
-
-    # Small weights (e.g. MoE router/gate projections, where N is the expert
-    # count rather than a hidden-size-scaled dimension) never reach oneDNN's
-    # compute-bound regime, no matter how large the batch gets: SGL's lower
-    # per-call dispatch overhead wins consistently across the full measured
-    # M range. Larger dense projections (qkv/o_proj/gate_up/down/lm_head)
-    # cross over to favoring oneDNN once batch size grows past decode-sized
-    # M, so they keep using oneDNN below.
-    if check_cpu_sgl_kernel(N, K, dtype):
-        # For small size GEMM, packed_weight might be float32
-        packed_weight = torch.ops._C.convert_weight_packed(layer.weight)
-        if getattr(layer, "bias", None) is not None:
-            layer.bias.data = layer.bias.to(torch.float32)
-        layer.cpu_linear = lambda x, weight, bias: cpu_ops.weight_packed_linear_cpu(
-            x,
-            packed_weight,
-            N,
-            bias,
-        )
-        if remove_weight:
-            layer.weight = torch.nn.Parameter(
-                torch.empty(0, dtype=dtype, device=layer.weight.device),
-                requires_grad=False,
-            )
-        logger.debug_once(
-            "CPU unquantized GEMM dispatch: using sgl-kernel weight_packed_linear"
-        )
-        return
-
-    if (
-        cpu_ops._supports_onednn
-        and current_platform.get_cpu_architecture() != CpuArchEnum.POWERPC
-    ):
-        try:
-            origin_weight = layer.weight
-            handler = cpu_ops.create_onednn_mm(origin_weight.t(), 32)
-            layer.cpu_linear = lambda x, weight, bias: cpu_ops.onednn_mm(
-                handler, x, bias
-            )
-            if remove_weight:
-                layer.weight = torch.nn.Parameter(
-                    torch.empty(0, dtype=dtype, device=layer.weight.device),
-                    requires_grad=False,
-                )
-            logger.debug_once("CPU unquantized GEMM dispatch: using oneDNN onednn_mm")
-            return
-        except RuntimeError as e:
-            logger.warning_once(
-                "Failed to create oneDNN linear, fallback to torch linear."
-                f" Exception: {e}"
-            )
-
-    # fallback case
-    layer.cpu_linear = lambda x, weight, bias: torch.nn.functional.linear(
-        x, weight, bias
+    from vllm.model_executor.layers.cpu_gemm import (
+        CpuGemmContext,
+        dispatch_cpu_gemm,
+        wrap_cpu_gemm_binding,
     )
-    logger.debug_once(
-        "CPU unquantized GEMM dispatch: using torch.nn.functional.linear (fallback)"
+
+    ctx = CpuGemmContext(
+        layer=layer,
+        n=N,
+        k=K,
+        dtype=dtype,
+        remove_weight=remove_weight,
     )
+    binding = dispatch_cpu_gemm(ctx)
+    if binding is None:
+        raise RuntimeError(
+            f"No usable CPU GEMM backend for layer with N={N} K={K} dtype={dtype}"
+        )
+
+    layer.cpu_linear = wrap_cpu_gemm_binding(binding).fn
+    layer.cpu_gemm_backend = binding.backend
 
 
 def cpu_unquantized_gemm(

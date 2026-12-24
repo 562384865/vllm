@@ -157,6 +157,21 @@ _maybe_promote_torch_symbols_for_rocm()
 
 import torch
 
+
+# torch < 2.14 (e.g. distro builds on RISC-V) cannot torch.compile on
+# Python 3.14; replace the decorator with an eager no-op so vLLM can import.
+import sys as _sys
+from packaging.version import Version as _Version
+
+if _sys.version_info >= (3, 14) and _Version(torch.__version__.split("+")[0]) < _Version("2.14.0"):
+
+    def _identity_compile(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
+        return lambda fn: fn
+
+    torch.compile = _identity_compile
+
 from vllm.utils.torch_version import is_torch_equal_or_newer
 
 # set some common config/environment variables that should be set
