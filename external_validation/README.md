@@ -14,7 +14,7 @@
 
 ## 部署和启动
 
-使用工作区的 [`deploy-b2p02.sh`](../../deploy-b2p02.sh) 部署。联网时可用 `TARGET=b2p01 ./deploy-b2p02.sh all` 从基线构建。复测已有优化版本时，把运行包和同目录的 `bundle.sha256` 放到板上，再从工作区运行 `runtime` 阶段。`RUNTIME_SOURCE` 和 `RUNTIME_OVERLAY` 是包内相对路径。
+使用 [`tools/deploy-b2p02.sh`](../tools/deploy-b2p02.sh) 部署。联网时可用 `TARGET=b2p01 ./deploy-b2p02.sh all` 从基线构建。复测已有优化版本时，把运行包和同目录的 `bundle.sha256` 放到板上，再从工作区运行 `runtime` 阶段。`RUNTIME_SOURCE` 和 `RUNTIME_OVERLAY` 是包内相对路径。
 
 ```bash
 TARGET=b2p02 PROXY_URL= \
@@ -152,3 +152,7 @@ bash webui.sh --frontend-url http://127.0.0.1:3000
 vLLM 服务本身提供 OpenAI 兼容 API，不内置 llama-server 那样的聊天 WebUI。`webui.sh` 自动检查 `/health`、`/v1/models` 是否列出 `SERVED_MODEL`，并通过流式 `/v1/chat/completions` 验证浏览器前端所需的基本对话通路；如果已经按 [`Open WebUI`](../docs/deployment/frameworks/open-webui.md) 文档启动前端，可用 `--frontend-url` 同时检查前端 HTTP 页面可访问。前端聊天质量仍需在浏览器中人工查看。
 
 固定矩阵、并发、PPL、对话和 WebUI 默认将 JSON 写入调用目录下的 `results/`。可用 `--output` 指定新文件，已有同名文件会保留。在线压测的结果路径由原生 `--result-dir` 和 `--result-filename` 参数控制。
+
+干净 EVB2A 环境可用 [`tools/deploy-evb2a.sh`](../tools/deploy-evb2a.sh) 从源码构建；
+按顺序应用功能 patch 时设置 `PATCH_DIR=/path/to/patches`，例如
+`PATCH_DIR=$PWD/../patches-rvv-pacc-20261224 ./tools/deploy-evb2a.sh all`。
