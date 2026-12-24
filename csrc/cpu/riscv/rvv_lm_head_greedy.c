@@ -182,10 +182,23 @@ static int pack_hidden(const __bf16* input, HeadDigits digits,
   "lw t1, (" #offset "+4)(%[a" #x "])\n"
 #endif
 
+#define QDOT_W_v0_v24 ".4byte 0xb382e057\n"
+#define QDOT_W_v8_v24 ".4byte 0xb382e457\n"
+#define QDOT_W_v16_v24 ".4byte 0xb382e857\n"
+#define QDOT_W_v4_v24 ".4byte 0xb3836257\n"
+#define QDOT_W_v12_v24 ".4byte 0xb3836657\n"
+#define QDOT_W_v20_v24 ".4byte 0xb3836a57\n"
+#define QDOT_W_v0_v28 ".4byte 0xb3c2e057\n"
+#define QDOT_W_v8_v28 ".4byte 0xb3c2e457\n"
+#define QDOT_W_v16_v28 ".4byte 0xb3c2e857\n"
+#define QDOT_W_v4_v28 ".4byte 0xb3c36257\n"
+#define QDOT_W_v12_v28 ".4byte 0xb3c36657\n"
+#define QDOT_W_v20_v28 ".4byte 0xb3c36a57\n"
+
 #define HEAD_DOT_PAIR(high, low, x, reg, offset)                  \
   HEAD_LOAD_DIGITS(x, offset)                                     \
-  ".insn r 0x57, 6, 0x59, " #high ", t0, " #reg "\n"              \
-  ".insn r 0x57, 6, 0x59, " #low ", t1, " #reg "\n"
+  QDOT_W_##high##_##reg                                           \
+  QDOT_W_##low##_##reg
 #define HEAD_DOT_ROWS(reg, offset)                                \
   HEAD_DOT_PAIR(v0, v4, 0, reg, offset)                           \
   ".if %c[rows] >= 2\n" HEAD_DOT_PAIR(v8, v12, 1, reg, offset)    \
@@ -304,10 +317,10 @@ static inline void dot_compact_row(const uint8_t* packed,
       "vor.vv v8, v8, v16\n"
       "addi %[x], %[x], 16\n"
       "vsetivli zero, 16, e32, m4, ta, ma\n"
-      ".insn r 0x57, 6, 0x59, v0, t0, v8\n"
-      ".insn r 0x57, 6, 0x59, v4, t1, v8\n"
-      ".insn r 0x57, 6, 0x59, v0, t2, v12\n"
-      ".insn r 0x57, 6, 0x59, v4, t3, v12\n"
+      ".4byte 0xb282e057\n"
+      ".4byte 0xb2836257\n"
+      ".4byte 0xb2c3e057\n"
+      ".4byte 0xb2c46257\n"
       "bne %[p], %[end], 1b\n"
       "vse32.v v0, (%[out])\n"
       "addi t0, %[out], 64\n"
