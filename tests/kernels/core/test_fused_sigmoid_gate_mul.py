@@ -75,6 +75,53 @@ def test_fused_sigmoid_gate_mul_fallback_noncontiguous():
     torch.testing.assert_close(result, expected, atol=0.0, rtol=0.0)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cpu(),
+    reason="requires the CPU backend",
+)
+@torch.inference_mode()
+def test_rvv_sigmoid_gate_preserves_bf16_rounding():
+    current_platform.import_kernels()
+    if not hasattr(torch.ops._C, "riscv_sigmoid_gate_mul_bf16"):
+        pytest.skip("requires RVV BF16 sigmoid gate")
+
+    gates = torch.arange(65536, dtype=torch.int32).to(torch.int16)
+    packed = torch.zeros(256, 265, dtype=torch.bfloat16)
+    packed[:, 3:259] = gates.view(torch.bfloat16).view(256, 256)
+    gate = packed[:, 3:259]
+    x = torch.linspace(-4, 4, 256, dtype=torch.bfloat16).expand_as(gate)
+    before = packed.view(torch.int16).clone()
+
+    expected = x * torch.sigmoid(gate)
+    actual = fused_sigmoid_gate_mul(x, gate)
+
+    assert torch.equal(actual.isnan(), expected.isnan())
+    valid = ~expected.isnan()
+    assert torch.equal(
+        actual.view(torch.int16)[valid], expected.view(torch.int16)[valid]
+    )
+    assert torch.equal(packed.view(torch.int16), before)
+
+
+@pytest.mark.skipif(not current_platform.is_cpu(), reason="requires the CPU backend")
+@torch.inference_mode()
+def test_rvv_sigmoid_gate_broadcasts_one_value_per_row():
+    current_platform.import_kernels()
+    op = getattr(torch.ops._C, "riscv_sigmoid_gate_mul_bf16", None)
+    if op is None:
+        pytest.skip("requires RVV BF16 sigmoid gate")
+
+    gate = torch.tensor([[-4.0, 1.0], [0.0, 1.0], [4.0, 1.0]], dtype=torch.bfloat16)[
+        :, :1
+    ]
+    x = torch.linspace(-4, 4, 3 * 2049, dtype=torch.bfloat16).view(3, 2049)
+    expected = x * torch.sigmoid(gate)
+    assert torch.equal(op(x, gate).view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(
+        fused_sigmoid_gate_mul(x, gate).view(torch.int16), expected.view(torch.int16)
+    )
+
+
 def _fp8_codes(q: torch.Tensor) -> torch.Tensor:
     """Sign-magnitude e4m3 bytes -> ordered ints (+0 == -0)."""
     b = q.view(torch.uint8).int()

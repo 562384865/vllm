@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 
 import vllm._cpu_ops as ops
+from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.mamba.ops.cpu import gdn_attention
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
@@ -90,6 +91,38 @@ SPEC_BATCHES = [
     pytest.param([8, 1, 3], [0, 2, 1], id="b3-uneven"),
     pytest.param([3, 0, 5], [2, 1, 5], id="b3-empty-row"),
 ]
+
+
+@pytest.mark.parametrize("norm_before_gate", [True, False])
+@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
+@torch.inference_mode()
+def test_rms_norm_gated_reads_strided_z(
+    default_vllm_config, norm_before_gate: bool, activation: str
+) -> None:
+    current_platform.import_kernels()
+    if not hasattr(getattr(torch.ops._C, "rms_norm_gated", None), "strided"):
+        pytest.skip("requires RVV strided RMSNormGated")
+
+    x = torch.randn(4, 32, 128, dtype=torch.bfloat16)
+    layer = RMSNormGated(
+        128,
+        eps=1e-6,
+        norm_before_gate=norm_before_gate,
+        dtype=x.dtype,
+        activation=activation,
+    )
+    qkvz = torch.randn(4, 12288, dtype=x.dtype)
+    padded_heads = torch.randn(4, 32, 160, dtype=x.dtype)
+    qkvz[0, -4096] = float("nan")
+    padded_heads[1, 0, 8] = float("nan")
+    for gate in (qkvz[:, -4096:].view_as(x), padded_heads[..., 8:136]):
+        expected = layer.forward_native(x, gate)
+        actual = layer.forward_cpu(x, gate)
+        assert torch.equal(actual.isnan(), expected.isnan())
+        valid = ~expected.isnan()
+        assert torch.equal(
+            actual.view(torch.int16)[valid], expected.view(torch.int16)[valid]
+        )
 
 
 @functools.lru_cache(maxsize=128, typed=False)
@@ -311,6 +344,58 @@ def test_fused_sigmoid_gating_delta_rule_update_cpu(
         atol=1e-2,
         rtol=1e-2,
     )
+
+
+@pytest.mark.parametrize("a_log_dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_single_token_gdn_decode_preserves_padded_state(
+    monkeypatch: pytest.MonkeyPatch, a_log_dtype: torch.dtype
+) -> None:
+    dim, heads = 128, 32
+    q_heads = heads // 2
+    rng = torch.Generator().manual_seed(19)
+    dtype = torch.bfloat16
+    stride = heads * dim * dim + 7
+    initial = torch.randn(3, stride, generator=rng) * 0.05
+    baseline, candidate = initial.clone(), initial.clone()
+
+    def state_view(storage: torch.Tensor) -> torch.Tensor:
+        return storage[:, : heads * dim * dim].view(3, heads, dim, dim)
+
+    starts = torch.tensor([0, 1], dtype=torch.int32)
+    a_log = torch.randn(heads, generator=rng, dtype=a_log_dtype)
+    dt_bias = torch.randn(heads, generator=rng, dtype=dtype)
+
+    # Revisit slot 2 after advancing slot 1. The unused slot and padding
+    # must remain unchanged for both backends.
+    for index in (2, 1, 2):
+        mixed = torch.randn(1, 1, 96, dim, generator=rng, dtype=dtype)
+        q, k, v, _ = mixed.split([q_heads, q_heads, heads, heads], dim=2)
+        a, b = torch.randn(2, 1, heads, generator=rng, dtype=dtype).unbind(0)
+        slots = torch.tensor([index], dtype=torch.int32)
+
+        def step(enabled: str, storage: torch.Tensor) -> torch.Tensor:
+            monkeypatch.setenv("VLLM_RVV_GDN_DECODE", enabled)
+            return ops.fused_sigmoid_gating_delta_rule_update_cpu(
+                A_log=a_log,
+                dt_bias=dt_bias,
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                initial_state_source=state_view(storage),
+                initial_state_indices=slots,
+                cu_seqlens=starts,
+                use_qk_l2norm_in_kernel=True,
+            )
+
+        expected = step("0", baseline)
+        actual = step("1", candidate)
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        assert torch.equal(candidate.view(torch.int32), baseline.view(torch.int32))
+        assert torch.equal(candidate[0], initial[0])
+        assert torch.equal(candidate[:, -7:], initial[:, -7:])
 
 
 def ref_spec_gated_delta_rule(
@@ -1033,6 +1118,95 @@ def test_causal_conv1d_torch_two_call_split(total_tokens: int, split: int) -> No
     out_split = torch.cat([out1, out2], dim=1)
 
     torch.testing.assert_close(out_split, out_full, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("layout", ["SD", "DS"])
+@pytest.mark.parametrize("dim", [67, 8192])
+@torch.inference_mode()
+def test_causal_conv1d_prefill_to_decode(layout: str, dim: int) -> None:
+    """Ragged strided QKV must preserve paged history across phase changes."""
+    rng = torch.Generator().manual_seed(17)
+
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, dtype=torch.bfloat16, generator=rng)
+
+    def view(storage: torch.Tensor) -> torch.Tensor:
+        stride = (1, dim) if layout == "SD" else (3, 1)
+        return storage.as_strided((5, dim, 3), (storage.stride(0), *stride))
+
+    weight = rand(dim, 4)
+    x = rand(68, dim + dim // 2)[:, :dim]
+    starts = torch.tensor([0, 1, 3, 3, 68], dtype=torch.int32)
+    slots = torch.tensor([3, 1, 4, 2], dtype=torch.int32)
+    initial = torch.tensor([True, False, True, True])
+    ref = rand(5, 3 * dim + 17)
+    actual = ref.clone()
+    prefill = gdn_attention.causal_conv1d_torch(
+        x.T, weight, None, view(ref), starts, slots, initial, "silu"
+    ).T
+    assert torch.equal(view(ref)[2], x[-3:].T)
+    assert torch.equal(view(ref)[3, :, :2], view(actual)[3, :, 1:])
+    assert torch.count_nonzero(view(ref)[1, :, 0]) == 0
+
+    packed = None
+    if hasattr(torch.ops._C, "riscv_pack_bf16_weight"):
+        packed, _ = torch.ops._C.riscv_pack_bf16_weight(weight, False)
+        got = torch.ops._C.riscv_causal_conv1d(
+            x, packed, view(actual), slots, starts, initial, -1
+        )
+        torch.testing.assert_close(got, prefill, atol=0, rtol=0)
+        assert torch.equal(actual, ref)
+
+    decode_slots = torch.tensor([2, 0, 1], dtype=torch.int32)
+    for _ in range(2):
+        step = rand(3, dim + dim // 2)[:, :dim]
+        decode = gdn_attention.causal_conv1d_update_cpu(
+            step, view(ref), weight, activation="silu", conv_state_indices=decode_slots
+        )
+        assert torch.equal(decode[1], step[1])
+        assert torch.equal(view(ref)[2, :, -1], step[0])
+        if packed is not None:
+            got = torch.ops._C.riscv_causal_conv1d(
+                step, packed, view(actual), decode_slots, None, None, 0
+            )
+            torch.testing.assert_close(got, decode, atol=0, rtol=0)
+            assert torch.equal(actual, ref)
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.ops._C, "riscv_causal_conv1d"),
+    reason="RISC-V RVV convolution is unavailable",
+)
+@torch.inference_mode()
+def test_rvv_causal_conv1d_prefill_row_boundaries() -> None:
+    """The full prefill matches a split prefill and preserves final history."""
+    rng = torch.Generator().manual_seed(17)
+    dim, tokens = 8192, 257
+    x = torch.randn(tokens, 12288, dtype=torch.bfloat16, generator=rng)[:, :dim]
+    weight = torch.randn(dim, 4, dtype=torch.bfloat16, generator=rng)
+    packed, _ = torch.ops._C.riscv_pack_bf16_weight(weight, False)
+    slot = torch.tensor([1], dtype=torch.int32)
+    state = torch.zeros(2, 3, dim, dtype=torch.bfloat16).transpose(1, 2)
+    split_state = state.clone(memory_format=torch.preserve_format)
+
+    def run(rows: torch.Tensor, cache: torch.Tensor, initial: bool) -> torch.Tensor:
+        return torch.ops._C.riscv_causal_conv1d(
+            rows,
+            packed,
+            cache,
+            slot,
+            torch.tensor([0, rows.size(0)], dtype=torch.int32),
+            torch.tensor([initial]),
+            -1,
+        )
+
+    actual = run(x, state, False)
+    reference = torch.cat(
+        [run(x[:128], split_state, False), run(x[128:], split_state, True)]
+    )
+    torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+    assert torch.equal(state, split_state)
+    assert torch.equal(state[1], x[-3:].T)
 
 
 @pytest.mark.skipif(

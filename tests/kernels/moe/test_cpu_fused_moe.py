@@ -758,3 +758,49 @@ def test_cpu_quantized_experts_accept_deepseekv3_routing(experts_cls):
     assert experts_cls._supports_routing_method(
         RoutingMethodType.DeepSeekV3, None, None
     )
+
+
+@pytest.mark.skipif(
+    current_platform.get_cpu_architecture() != CpuArchEnum.RISCV
+    or not hasattr(torch.ops._C, "riscv_pack_bf16_weight"),
+    reason="RVV packed BF16 linear is unavailable",
+)
+@torch.inference_mode()
+def test_shared_routed_single_token_matches_shared_swiglu():
+    """Fused shared SwiGLU must preserve the unfused BF16 rounding."""
+    ops = torch.ops._C
+    hidden = inter = 128
+    x = torch.zeros(1, hidden, dtype=torch.bfloat16)
+    x[0, 0] = 1
+    gate_up = x.new_zeros((2 * inter, hidden))
+    # At these BF16 inputs the RVV exp approximation and scalar exp
+    # round the activation to different BF16 values.
+    gate_up[0, 0] = -0.38671875
+    gate_up[inter, 0] = 0.67578125
+    down = x.new_zeros((hidden, inter))
+    down[0, 0] = 1
+    gate = x.new_zeros((1, hidden))
+    gu, dw, sw = [
+        ops.riscv_pack_bf16_weight(w, False)[0] for w in (gate_up, down, gate)
+    ]
+    gu_out = x.new_empty((1, 2 * inter))
+    act = x.new_empty((1, inter))
+    ref = torch.empty_like(x)
+    ops.riscv_linear_bf16(x, gu, 2 * inter, None, False, gu_out)
+    ops.silu_and_mul(act, gu_out)
+    ops.riscv_linear_bf16(act, dw, hidden, None, False, ref)
+    ref *= 0.5
+
+    got = torch.empty_like(x)
+    ops.qwen_shared_routed_single_token(
+        x,
+        gu,
+        dw,
+        sw,
+        x.new_zeros((1, 2 * inter, hidden)),
+        x.new_zeros((1, hidden, inter)),
+        torch.ones(1, 1, dtype=torch.float32),
+        torch.zeros(1, 1, dtype=torch.int32),
+        got,
+    )
+    torch.testing.assert_close(got, ref, atol=0, rtol=0)

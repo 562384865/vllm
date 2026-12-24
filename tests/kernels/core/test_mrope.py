@@ -7,6 +7,7 @@ import torch
 
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.mrope import (
+    MRotaryEmbedding,
     apply_interleaved_rope,
     triton_mrope,
 )
@@ -78,6 +79,41 @@ def test_apply_interleaved_rope():
 
     expected = torch.tensor([[0, 11, 22, 3, 4], [5, 16, 27, 8, 9]])
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.ops._C, "riscv_mrope_bf16"),
+    reason="requires RVV BF16 MRoPE",
+)
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("multimodal", [False, True])
+@torch.inference_mode()
+def test_rvv_mrope_matches_native_bf16(default_vllm_config, interleaved, multimodal):
+    rope = MRotaryEmbedding(
+        head_size=256,
+        rotary_dim=64,
+        max_position_embeddings=128,
+        base=10000000,
+        is_neox_style=True,
+        dtype=torch.bfloat16,
+        mrope_section=[11, 11, 10],
+        mrope_interleaved=interleaved,
+        positions_factor=1,
+    )
+    tokens = 37
+    t = torch.arange(tokens) * 2 - 1
+    positions = torch.stack((t, t + 3, t + 7)) if multimodal else t
+    generator = torch.Generator().manual_seed(9)
+    packed = torch.randn(tokens, 791, dtype=torch.bfloat16, generator=generator)
+    before = packed.clone()
+    q, k = packed[:, :512], packed[:, 512:768]
+
+    expected_q, expected_k = rope.forward_native(positions, q, k)
+    actual_q, actual_k = rope.forward_cpu(positions, q, k)
+
+    assert torch.equal(actual_q.view(torch.int16), expected_q.view(torch.int16))
+    assert torch.equal(actual_k.view(torch.int16), expected_k.view(torch.int16))
+    assert torch.equal(packed, before)
 
 
 @pytest.mark.skipif(
