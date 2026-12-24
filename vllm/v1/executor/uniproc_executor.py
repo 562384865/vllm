@@ -45,6 +45,22 @@ class AsyncOutputFuture(Future):
         return super().result()
 
 
+class _ImmediateFuture:
+    __slots__ = ("value", "exc")
+
+    def __init__(self):
+        self.value = None
+        self.exc = None
+
+    def done(self) -> bool:
+        return True
+
+    def result(self):
+        if self.exc is not None:
+            raise self.exc
+        return self.value
+
+
 class UniProcExecutor(Executor):
     def _init_executor(self) -> None:
         """Initialize the worker and load the model."""
@@ -113,9 +129,41 @@ class UniProcExecutor(Executor):
             future.set_exception(e)
         return future
 
+    def _direct_worker_methods(self):
+        direct_execute = getattr(self, "_direct_execute_model", None)
+        if direct_execute is not None:
+            return direct_execute, self._direct_sample_tokens
+        dw = self.driver_worker
+        inner = getattr(dw, "worker", None)
+        if inner is None:
+            return None, None
+        runner = getattr(inner, "model_runner", None)
+        target = runner if runner is not None else inner
+        self._direct_execute_model = target.execute_model
+        self._direct_sample_tokens = target.sample_tokens
+        self._immediate_future = _ImmediateFuture()
+        return self._direct_execute_model, self._direct_sample_tokens
+
     def execute_model(  # type: ignore[override]
         self, scheduler_output: SchedulerOutput, non_block: bool = False
     ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
+        direct_execute = self.__dict__.get("_direct_execute_model")
+        if direct_execute is None:
+            direct_execute, _ = self._direct_worker_methods()
+        if direct_execute is not None and not scheduler_output.scheduled_new_reqs:
+            if non_block:
+                fut = self._immediate_future
+                try:
+                    fut.exc = None
+                    fut.value = direct_execute(scheduler_output)
+                except BaseException as exc:
+                    fut.value = None
+                    fut.exc = exc
+                return fut
+            result = direct_execute(scheduler_output)
+            if isinstance(result, AsyncModelRunnerOutput):
+                result = result.get_output()
+            return result
         output = self.collective_rpc(
             "execute_model",
             args=(scheduler_output,),
@@ -131,6 +179,23 @@ class UniProcExecutor(Executor):
     def sample_tokens(  # type: ignore[override]
         self, grammar_output: GrammarOutput | None, non_block: bool = False
     ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
+        direct_sample = self.__dict__.get("_direct_sample_tokens")
+        if direct_sample is None:
+            _, direct_sample = self._direct_worker_methods()
+        if direct_sample is not None:
+            if non_block:
+                fut = self._immediate_future
+                try:
+                    fut.exc = None
+                    fut.value = direct_sample(grammar_output)
+                except BaseException as exc:
+                    fut.value = None
+                    fut.exc = exc
+                return fut
+            result = direct_sample(grammar_output)
+            if isinstance(result, AsyncModelRunnerOutput):
+                result = result.get_output()
+            return result
         return self.collective_rpc(
             "sample_tokens",
             args=(grammar_output,),

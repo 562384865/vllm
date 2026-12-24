@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
 from math import lcm
-from typing import Any
+from typing import Any, Literal
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -728,7 +728,150 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
-    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+    def _fast_single_decode_schedule(self, phase):
+        static_ok = getattr(self, "_fast_schedule_static_ok", None)
+        if static_ok is None:
+            static_ok = not (
+                self.connector is not None
+                or self.ec_connector is not None
+                or self.aux_output_connector is not None
+                or self.lora_config is not None
+                or self.collect_stats
+                or self.defer_block_free
+                or self.num_spec_tokens
+                or self.vllm_config.speculative_config is not None
+                or self.need_mamba_block_aligned_split
+                or self.pp_microbatch_cap is not None
+                or self.dynamic_sd_lookup is not None
+                or self.scheduler_config.async_scheduling
+            )
+            self._fast_schedule_static_ok = static_ok
+        if (
+            not static_ok
+            or phase == "prefill"
+            or self._pause_state != PauseState.UNPAUSED
+            or self.finished_req_ids
+            or self.reset_preempted_req_ids
+            or self.finished_req_ids_dict
+            or self.dropped_streaming_updates
+            or self.waiting
+            or self.deferred_waiting
+            or self.kv_holding_waiting
+            or self.async_kv_waiting
+            or len(self.running) != 1
+        ):
+            return None
+        request = self.running[0]
+        if (
+            request.status != RequestStatus.RUNNING
+            or request.is_prefill_chunk
+            or request.has_encoder_inputs
+            or request.spec_token_ids
+            or request.num_output_placeholders
+            or request.num_stale_output_tokens
+            or request.num_in_flight_tokens
+            or self.current_step < request.next_decode_eligible_step
+            or self._needs_no_more_steps(request)
+        ):
+            return None
+        num_new_tokens = (
+            request.num_tokens_with_spec
+            + request.num_output_placeholders
+            - request.num_computed_tokens
+        )
+        if num_new_tokens != 1:
+            return None
+        if (
+            request.num_computed_tokens
+            >= self.max_model_len - self.num_sampled_tokens_per_step
+        ):
+            return None
+        kvc = self.kv_cache_manager
+        if (
+            kvc.enable_caching
+            or kvc._has_sliding_window_group
+            or any(
+                request.num_computed_tokens % block_size == 0
+                for block_size in kvc._decode_block_sizes
+            )
+        ):
+            return None
+
+        req_id = request.request_id
+        self.current_step += 1
+        sched_cache = getattr(self, "_fast_sched_output_cache", None)
+        if sched_cache is not None and sched_cache[0] == req_id:
+            cached_reqs_data = sched_cache[1]
+            scheduler_output = sched_cache[2]
+            cached_reqs_data.__dict__.pop("_req_id_to_num_output_tokens", None)
+            cached_reqs_data.num_computed_tokens[0] = request.num_computed_tokens
+            cached_reqs_data.num_output_tokens[0] = request.num_output_tokens
+            scheduler_output.preempted_req_ids = self.reset_preempted_req_ids
+            scheduler_output.finished_req_ids = self.finished_req_ids
+            scheduler_output.free_encoder_mm_hashes = (
+                self.encoder_cache_manager.get_freed_mm_hashes()
+            )
+            scheduler_output.encoder_cache_events = (
+                self.encoder_cache_manager.take_events() or None
+            )
+            scheduler_output.encoder_cache_epoch = self._encoder_cache_epoch
+            scheduler_output.has_structured_output_requests = False
+            scheduler_output.has_structured_output_spec_decode = False
+            scheduler_output.pending_structured_output_tokens = False
+            scheduler_output.has_sync_kv_loads = False
+            scheduler_output.has_pending_kv_transfers = bool(
+                self._kv_transfer_req_ids
+            )
+            scheduler_output.kv_cache_block_copies = None
+            scheduler_output.num_spec_tokens_to_schedule = 0
+            scheduler_output.skip_drafts = True
+            scheduler_output._fast_decode = True
+            self._update_after_schedule(scheduler_output)
+            return scheduler_output
+        cached_reqs_data = CachedRequestData(
+            req_ids=[req_id],
+            new_token_ids=[],
+            new_block_ids=[None],
+            num_computed_tokens=[request.num_computed_tokens],
+            num_output_tokens=[request.num_output_tokens],
+        )
+        num_scheduled_tokens = {req_id: 1}
+        scheduler_output = SchedulerOutput(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=cached_reqs_data,
+            num_scheduled_tokens=num_scheduled_tokens,
+            total_num_scheduled_tokens=1,
+            scheduled_spec_decode_tokens={},
+            scheduled_encoder_inputs={},
+            iteration_details=None,
+            preempted_req_ids=self.reset_preempted_req_ids,
+            finished_req_ids=self.finished_req_ids,
+            free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
+            encoder_cache_events=self.encoder_cache_manager.take_events() or None,
+            encoder_cache_epoch=self._encoder_cache_epoch,
+            encoder_input_updates={},
+            new_block_ids_to_zero=None,
+            has_sync_kv_loads=False,
+            has_pending_kv_transfers=bool(self._kv_transfer_req_ids),
+            kv_cache_block_copies=None,
+            kv_connector_block_state=None,
+            num_spec_tokens_to_schedule=0,
+            skip_drafts=True,
+        )
+        self._fast_sched_output_cache = (req_id, cached_reqs_data, scheduler_output)
+        scheduler_output._fast_decode = True
+        self._update_after_schedule(scheduler_output)
+        return scheduler_output
+
+    def schedule(
+        self,
+        throttle_prefills: bool = False,
+        *,
+        phase: Literal["prefill", "decode"] | None = None,
+    ) -> SchedulerOutput:
+        fast = self._fast_single_decode_schedule(phase)
+        if fast is not None:
+            return fast
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -826,7 +969,15 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            if defer_prefills and request.is_prefill_chunk:
+            if phase == "prefill" and not request.is_prefill_chunk:
+                req_index += 1
+                continue
+
+            if phase == "decode" and request.num_in_flight_tokens:
+                req_index += 1
+                continue
+
+            if (phase == "decode" or defer_prefills) and request.is_prefill_chunk:
                 # DP prefill balancing: defer this in-progress prefill chunk to a
                 # cadence-aligned step; decodes still run to fill this step.
                 req_index += 1
@@ -927,6 +1078,11 @@ class Scheduler(SchedulerInterface):
                         self.connector is not None
                         and self.connector.has_pending_block_frees()
                     ):
+                        break
+
+                    # A phase-restricted step skips part of the running queue.
+                    # Let an unrestricted step handle allocation pressure.
+                    if phase is not None:
                         break
 
                     # The request cannot be scheduled.
@@ -1066,7 +1222,11 @@ class Scheduler(SchedulerInterface):
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         # Next, schedule the WAITING requests.
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        if (
+            phase != "decode"
+            and not preempted_reqs
+            and self._pause_state != PauseState.PAUSED_ALL
+        ):
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
@@ -2390,11 +2550,207 @@ class Scheduler(SchedulerInterface):
         )
         return GrammarOutput(structured_output_request_ids, bitmask)
 
+    def _fast_update_active(self, req_id, scheduler_output, model_runner_output):
+        if (
+            len(self.running) != 1
+            or scheduler_output.total_num_scheduled_tokens != 1
+            or len(scheduler_output.num_scheduled_tokens) != 1
+            or scheduler_output.num_scheduled_tokens.get(req_id) != 1
+        ):
+            return None
+        req_ids = model_runner_output.req_ids
+        if len(req_ids) != 1 or req_ids[0] != req_id:
+            return None
+        sampled = model_runner_output.sampled_token_ids
+        if not sampled or len(sampled) != 1 or not sampled[0] or len(sampled[0]) != 1:
+            return None
+        request = self.requests.get(req_id)
+        if (
+            request is None
+            or request.is_finished()
+            or request.num_in_flight_tokens != 1
+            or request.num_stale_output_tokens
+            or request.num_output_placeholders
+            or request.has_encoder_inputs
+            or request.is_prefill_chunk
+        ):
+            return None
+        token = sampled[0][0]
+        sp = request.sampling_params
+        if (
+            token == sp.eos_token_id
+            or token in sp.stop_token_ids_set
+            or request.num_tokens + 1 >= self.max_model_len
+            or request.num_output_tokens + 1 >= request.max_tokens
+        ):
+            return None
+        request.num_in_flight_tokens -= 1
+        if request._block_hasher is None:
+            request._output_token_ids.append(token)
+            request._all_token_ids.append(token)
+        else:
+            request.append_output_token_ids(token)
+        return {
+            request.client_index: EngineCoreOutputs(
+                outputs=[
+                    EngineCoreOutput(
+                        request_id=req_id,
+                        new_token_ids=sampled[0],
+                        finish_reason=None,
+                        new_logprobs=None,
+                        new_sampling_mask=None,
+                        new_prompt_logprobs_tensors=None,
+                        prompt_token_id_logprobs=None,
+                        pooling_output=None,
+                        stop_reason=request.stop_reason,
+                        events=request.take_events(),
+                        prefill_stats=None,
+                        spec_decode_metrics=None,
+                        kv_transfer_params=None,
+                        ec_transfer_params=None,
+                        trace_headers=request.trace_headers,
+                        routed_experts=None,
+                        num_nans_in_logits=request.num_nans_in_logits,
+                        watermarking=None,
+                        aux_objects=None,
+                    )
+                ]
+            )
+        }
+
+    def _fast_single_decode_update(self, scheduler_output, model_runner_output):
+        static_ok = getattr(self, "_fast_update_static_ok", None)
+        if static_ok is None:
+            static_ok = not (
+                self.connector is not None
+                or self.ec_connector is not None
+                or self.aux_output_connector is not None
+                or self.collect_stats
+                or self.defer_block_free
+            )
+            self._fast_update_static_ok = static_ok
+        active_id = getattr(self, "_fast_update_req_id", None)
+        if static_ok and active_id is not None:
+            result = self._fast_update_active(
+                active_id, scheduler_output, model_runner_output
+            )
+            if result is not None:
+                return result
+            self._fast_update_req_id = None
+        if (
+            not static_ok
+            or self.running.__len__() != 1
+            or scheduler_output.total_num_scheduled_tokens != 1
+            or len(scheduler_output.num_scheduled_tokens) != 1
+            or scheduler_output.scheduled_spec_decode_tokens
+            or getattr(scheduler_output, "has_structured_output_requests", False)
+            or getattr(scheduler_output, "pending_structured_output_tokens", None)
+            or getattr(self, "dropped_streaming_updates", None)
+            or self.finished_req_ids_dict
+        ):
+            return None
+        if (
+            model_runner_output.logprobs is not None
+            or model_runner_output.prompt_logprobs_dict
+            or model_runner_output.prompt_token_id_logprobs_dict
+            or getattr(model_runner_output, "sampling_masks", None) is not None
+            or model_runner_output.num_nans_in_logits is not None
+            or model_runner_output.pooler_output is not None
+            or getattr(model_runner_output, "num_drafted_tokens_per_req", None)
+            is not None
+            or getattr(model_runner_output, "num_verified_tokens_per_req", None)
+            is not None
+            or model_runner_output.kv_connector_output is not None
+            or model_runner_output.ec_connector_output is not None
+            or getattr(model_runner_output, "cudagraph_stats", None) is not None
+            or getattr(model_runner_output, "aux_dropped_objects", None)
+        ):
+            return None
+        req_ids = model_runner_output.req_ids
+        sampled = model_runner_output.sampled_token_ids
+        if (
+            len(req_ids) != 1
+            or not sampled
+            or len(sampled) != 1
+            or not sampled[0]
+            or len(sampled[0]) != 1
+        ):
+            return None
+        req_id = req_ids[0]
+        if scheduler_output.num_scheduled_tokens.get(req_id) != 1:
+            return None
+        request = self.requests.get(req_id)
+        if (
+            request is None
+            or request.is_finished()
+            or request.num_in_flight_tokens != 1
+            or request.num_stale_output_tokens
+            or request.num_output_placeholders
+            or request.has_encoder_inputs
+            or request.is_prefill_chunk
+        ):
+            return None
+        sp = request.sampling_params
+        if (
+            sp is None
+            or sp.repetition_detection is not None
+            or getattr(sp, "guided_decoding", None) is not None
+            or getattr(sp, "stop", None)
+        ):
+            return None
+        token = sampled[0][0]
+        if (
+            token == sp.eos_token_id
+            or token in sp.stop_token_ids_set
+            or request.num_tokens + 1 >= self.max_model_len
+            or request.num_output_tokens + 1 >= request.max_tokens
+        ):
+            return None
+        request.num_in_flight_tokens -= 1
+        if request._block_hasher is None:
+            request._output_token_ids.append(token)
+            request._all_token_ids.append(token)
+        else:
+            request.append_output_token_ids(token)
+        self._fast_update_req_id = req_id
+        outputs = {
+            request.client_index: [
+                EngineCoreOutput(
+                    request_id=req_id,
+                    new_token_ids=sampled[0],
+                    finish_reason=None,
+                    new_logprobs=None,
+                    new_sampling_mask=None,
+                    new_prompt_logprobs_tensors=None,
+                    prompt_token_id_logprobs=None,
+                    pooling_output=None,
+                    stop_reason=request.stop_reason,
+                    events=request.take_events(),
+                    prefill_stats=None,
+                    spec_decode_metrics=None,
+                    kv_transfer_params=None,
+                    ec_transfer_params=None,
+                    trace_headers=request.trace_headers,
+                    routed_experts=None,
+                    num_nans_in_logits=request.num_nans_in_logits,
+                    watermarking=None,
+                    aux_objects=None,
+                )
+            ]
+        }
+        return {
+            client_index: EngineCoreOutputs(outputs=outs)
+            for client_index, outs in outputs.items()
+        }
+
     def update_from_output(
         self,
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        fast = self._fast_single_decode_update(scheduler_output, model_runner_output)
+        if fast is not None:
+            return fast
         # A step with tokens can make schedule() produce work again.
         if (
             scheduler_output.total_num_scheduled_tokens

@@ -608,6 +608,43 @@ class CPUSampler:
         idx_mapping = input_batch.idx_mapping
         idx_mapping_np = input_batch.idx_mapping_np
         cu_num_logits_np = input_batch.cu_num_logits_np
+        if (
+            input_batch.num_reqs == 1
+            and input_batch.num_tokens == 1
+            and not self.compute_nans
+            and self.trace_replay_state is None
+            and not self.return_sampling_mask
+        ):
+            req_idx = int(idx_mapping_np[0])
+            if (
+                self.sampling_states.temperature_np[req_idx] == 0.0
+                and self.sampling_states.num_logprobs[req_idx] == NO_LOGPROBS
+                and self.logprob_token_ids_state.num_token_ids_np[req_idx] == 0
+                and not self.needs_logits_processing[req_idx]
+            ):
+                sampled = gumbel_sample(
+                    logits,
+                    expanded_idx_mapping,
+                    self.sampling_states.temperature,
+                    self.sampling_states.seeds,
+                    input_batch.positions,
+                    apply_temperature=False,
+                    is_drafting=False,
+                    use_fp64=False,
+                )
+                num_sampled = input_batch.seq_lens.new_ones(1)
+                if int(input_batch.seq_lens[0]) < int(
+                    self.req_states.prefill_len[req_idx]
+                ):
+                    num_sampled.zero_()
+                num_rejected = torch.zeros_like(num_sampled)
+                return SamplerOutput(
+                    sampled_token_ids=sampled.view(-1, 1),
+                    logprobs_tensors=None,
+                    num_nans=None,
+                    num_sampled=num_sampled,
+                    num_rejected=num_rejected,
+                )
         expanded_local_pos = input_batch.expanded_local_pos
         pos = input_batch.positions[input_batch.logits_indices]
         input_ids = input_batch.input_ids[input_batch.logits_indices]

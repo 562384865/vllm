@@ -224,6 +224,12 @@ class KVCacheManager:
             )
             for group in kv_cache_config.kv_cache_groups
         )
+        self._decode_block_sizes = tuple(
+            group.block_size for group in kv_cache_config.kv_cache_groups
+        )
+        self._has_sliding_window_group = any(
+            window for _, window in self.kv_cache_event_metadata
+        )
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
         # via create_kv_cache_blocks instead of creating new ones to avoid GC
@@ -537,6 +543,33 @@ class KVCacheManager:
                 "num_new_tokens must be greater than 0 when there are no "
                 "computed tokens to adopt"
             )
+        if (
+            num_new_tokens == 1
+            and num_new_computed_tokens == 0
+            and num_external_computed_tokens == 0
+            and new_computed_blocks is None
+            and num_lookahead_tokens == 0
+            and not delay_cache_blocks
+            and num_encoder_tokens == 0
+            and not full_sequence_must_fit
+            and reserved_blocks == 0
+            and not self.enable_caching
+            and not self._has_sliding_window_group
+            and request.status == RequestStatus.RUNNING
+            and request.num_in_flight_tokens == 0
+            and request.num_output_placeholders == 0
+            and not request.has_encoder_inputs
+            and not request.spec_token_ids
+        ):
+            num_computed = request.num_computed_tokens
+            if (
+                0 < num_computed < self.max_model_len
+                and all(
+                    num_computed % block_size != 0
+                    for block_size in self._decode_block_sizes
+                )
+            ):
+                return self.empty_kv_cache_blocks
 
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks

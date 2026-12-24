@@ -630,7 +630,9 @@ class EngineCore:
             raise err
 
     def _untimed_iteration_details(
-        self, scheduler_output: SchedulerOutput | None
+        self,
+        scheduler_output: SchedulerOutput | None,
+        elapsed_ms: float | None = None,
     ) -> SchedulerIterationDetails | None:
         """Details of a finished iteration that the output worker does not time."""
         enable_details = (
@@ -657,6 +659,7 @@ class EngineCore:
                 num_ctx_tokens=0,
                 num_generation_requests=0,
                 num_generation_tokens=0,
+                elapsed_ms=elapsed_ms,
                 is_dummy=True,
             )
         else:
@@ -668,6 +671,7 @@ class EngineCore:
                 num_ctx_tokens=details.num_ctx_tokens,
                 num_generation_requests=details.num_generation_requests,
                 num_generation_tokens=details.num_generation_tokens,
+                elapsed_ms=elapsed_ms,
                 num_encoder_inputs=details.num_encoder_inputs,
                 num_encoder_output_tokens=details.num_encoder_output_tokens,
                 scheduled_workload=details.scheduled_workload,
@@ -680,6 +684,7 @@ class EngineCore:
     ) -> SchedulerStats:
         stats = self.scheduler.make_stats() or SchedulerStats()
         stats.iteration_records = [iteration_details]
+        stats.iteration_details = iteration_details
         return stats
 
     def _attach_iteration_details(
@@ -697,6 +702,7 @@ class EngineCore:
         else:
             # Replaces the worker output's (empty) list rather than extending it.
             eco.scheduler_stats.iteration_records = [iteration_details]
+            eco.scheduler_stats.iteration_details = iteration_details
 
     def _attach_weight_version(self, outputs: dict[int, EngineCoreOutputs]) -> None:
         # Weight versions change only while generation is paused.
@@ -720,15 +726,39 @@ class EngineCore:
         if not self.scheduler.has_requests():
             return {}, False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        if (
+            getattr(scheduler_output, "_fast_decode", False)
+            and not scheduler_output.has_structured_output_requests
+            and not scheduler_output.pending_structured_output_tokens
+        ):
+            self.num_executed_steps += 1
+            model_output = self.model_executor.execute_model(scheduler_output)
+            if model_output is None:
+                model_output = self.model_executor.sample_tokens(None)
+            self._process_aborts_queue()
+            engine_core_outputs = self.scheduler.update_from_output(
+                scheduler_output, model_output
+            )
+            self._attach_weight_version(engine_core_outputs)
+            return engine_core_outputs, True
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
+        details_enabled = (
+            self.vllm_config.observability_config.enable_logging_iteration_details
+        )
+        t0 = time.perf_counter() if details_enabled else 0.0
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
-        iteration_details = self._untimed_iteration_details(scheduler_output)
+        elapsed_ms = (
+            (time.perf_counter() - t0) * 1000.0 if details_enabled else None
+        )
+        iteration_details = self._untimed_iteration_details(
+            scheduler_output, elapsed_ms
+        )
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
@@ -1931,6 +1961,7 @@ class EngineCoreProc(EngineCore):
         # No request output carries the iteration records a dummy batch returns.
         if records and (stats := self.scheduler.make_stats()) is not None:
             stats.iteration_records = records
+            stats.iteration_details = records[-1]
             self.output_queue.put_nowait((0, EngineCoreOutputs(scheduler_stats=stats)))
 
     def _process_engine_step(self) -> bool:

@@ -245,6 +245,7 @@ class SchedulerStats:
     # Iterations to report: timed on the GPU by the output worker, or untimed
     # from EngineCore.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
+    iteration_details: SchedulerIterationDetails | None = None
     # The waiting requests when these stats were made, which is later than the
     # iterations in iteration_records ran. Only with
     # --enable-logging-iteration-details.

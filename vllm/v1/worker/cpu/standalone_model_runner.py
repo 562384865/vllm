@@ -48,7 +48,7 @@ from vllm.v1.worker.cpu.attn_utils import (
     init_attn_backend,
     init_kv_cache,
 )
-from vllm.v1.worker.cpu.block_table import CPUBlockTables
+from vllm.v1.worker.cpu.block_table import CPUBlockTables, _fast_decode_lib
 from vllm.v1.worker.cpu.ec_connector import get_ec_connector
 from vllm.v1.worker.cpu.encoder_cache import EncoderCache
 from vllm.v1.worker.cpu.input_batch import (
@@ -209,6 +209,11 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         # KV Connector if configured.
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
         self.execute_model_state: ExecuteModelState | None = None
+        self._single_decode_req_state = None
+        self._decode_expanded_local_pos = None
+        self._decode_cu_num_logits = None
+        self._decode_cu_num_logits_np = None
+        self._greedy_lm_head = None
 
         set_offloader(create_offloader(self.vllm_config.offload_config))
 
@@ -317,6 +322,11 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             )
 
         get_offloader().post_init()
+
+        if self.is_last_pp_rank and not self.is_pooling_model:
+            from vllm.v1.worker.cpu.greedy_lm_head import maybe_create_greedy_lm_head
+
+            self._greedy_lm_head = maybe_create_greedy_lm_head(self)
 
         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
             compile_model_with_stock_torch(self.model, self.vllm_config)
@@ -685,6 +695,27 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         # Add new blocks and update num_computed_tokens for the existing requests.
         reqs = scheduler_output.scheduled_cached_reqs
         num_computed_tokens_np = self.req_states.num_computed_tokens_np
+        if (
+            len(reqs.req_ids) == 1
+            and reqs.new_block_ids[0] is None
+            and not scheduler_output.new_block_ids_to_zero
+            and not scheduler_output.kv_cache_block_copies
+        ):
+            req_id = reqs.req_ids[0]
+            req_index = self.req_states.req_id_to_index.get(req_id)
+            if req_index is not None:
+                num_computed_tokens_np[req_index] = reqs.num_computed_tokens[0]
+                if (
+                    self.req_states.num_computed_prefill_tokens[req_index]
+                    >= self.req_states.prefill_len_np[req_index]
+                ):
+                    return
+                np.minimum(
+                    self.req_states.num_computed_tokens_np,
+                    self.req_states.prefill_len_np,
+                    out=self.req_states.num_computed_prefill_tokens,
+                )
+                return
         for req_id, num_computed_tokens, req_new_block_ids in zip(
             reqs.req_ids, reqs.num_computed_tokens, reqs.new_block_ids
         ):
@@ -727,6 +758,36 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         num_reqs = len(num_tokens_per_req)
         num_toks = scheduler_output.total_num_scheduled_tokens
         max_query_len = max(scheduler_output.num_scheduled_tokens.values())
+
+        if not dummy_run and num_reqs == 1 and num_toks == 1:
+            req_id = next(iter(num_tokens_per_req))
+            req_index = self.req_states.req_id_to_index[req_id]
+            prefill_len = int(self.req_states.prefill_len_np[req_index])
+            computed_prefill = int(
+                self.req_states.num_computed_prefill_tokens[req_index]
+            )
+            if computed_prefill >= prefill_len:
+                cache_key = (req_id, req_index, prefill_len, computed_prefill)
+                cached = self._single_decode_req_state
+                if cached is not None and cached[0] == cache_key:
+                    return cached[1], 1
+                state = BatchReqState(
+                    req_ids=[req_id],
+                    num_scheduled_tokens=np.array([1], dtype=np.int32),
+                    num_tokens=1,
+                    idx_mapping_np=np.array([req_index], dtype=np.intp),
+                    prefill_len_np=np.array([prefill_len], dtype=np.int32),
+                    num_computed_prefill_tokens_np=np.array(
+                        [computed_prefill], dtype=np.int32
+                    ),
+                    is_prefilling_np=np.array([False], dtype=bool),
+                    has_prefill=False,
+                    prefill_runs_as_decode_np=None,
+                    decode_graph_eligible=True,
+                    max_seq_len_np=None,
+                )
+                self._single_decode_req_state = (cache_key, state)
+                return state, 1
 
         if dummy_run:
             # Dummy batches are uniform by construction.
@@ -786,10 +847,66 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         scheduler_output: SchedulerOutput,
         batch_req_state: BatchReqState,
     ) -> InputBatch:
+        if getattr(self, "_single_decode_prewritten", False):
+            cached_batch = getattr(self, "_single_decode_input_batch", None)
+            if cached_batch is not None and cached_batch[0] is batch_req_state:
+                cached_input = cached_batch[1]
+                self._single_decode_prewritten = False
+                cached_input.has_structured_output_reqs = (
+                    scheduler_output.has_structured_output_requests
+                )
+                if envs.VLLM_MOE_SKIP_PADDING:
+                    cached_input.is_padding.fill_(False)
+                return cached_input
+            self._single_decode_prewritten = False
         num_tokens = batch_req_state.num_tokens
         assert num_tokens > 0
         req_ids = batch_req_state.req_ids
         num_reqs = len(req_ids)
+
+        if (
+            num_reqs == 1
+            and num_tokens == 1
+            and not batch_req_state.has_prefill
+            and self.fast_prefill is None
+            and self.model_config.rswa_window is None
+        ):
+            cached_batch = getattr(self, "_single_decode_input_batch", None)
+            if cached_batch is not None and cached_batch[0] is batch_req_state:
+                cached_input = cached_batch[1]
+                if getattr(self, "_single_decode_prewritten", False):
+                    self._single_decode_prewritten = False
+                    cached_input.has_structured_output_reqs = (
+                        scheduler_output.has_structured_output_requests
+                    )
+                    if envs.VLLM_MOE_SKIP_PADDING:
+                        cached_input.is_padding.fill_(False)
+                    return cached_input
+                run_cache = self._single_decode_run_cache
+                (
+                    _,
+                    qsl_np,
+                    positions_np,
+                    seq_lens_np,
+                    input_ids_np,
+                    last_np,
+                    computed_np,
+                    _,
+                ) = run_cache
+                req_state_idx = int(cached_input.idx_mapping_np[0])
+                position = int(computed_np[req_state_idx])
+                qsl_np[0] = 0
+                qsl_np[1] = 1
+                positions_np[0] = position
+                seq_lens_np[0] = position + 1
+                input_ids_np[0] = int(last_np[req_state_idx, 0])
+                cached_input.num_computed_tokens_np[0] = position
+                cached_input.has_structured_output_reqs = (
+                    scheduler_output.has_structured_output_requests
+                )
+                if envs.VLLM_MOE_SKIP_PADDING:
+                    cached_input.is_padding.fill_(False)
+                return cached_input
 
         is_padding = self.input_buffers.is_padding[:num_tokens]
         if envs.VLLM_MOE_SKIP_PADDING:
@@ -797,68 +914,131 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
         num_scheduled_tokens = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = torch.from_numpy(idx_mapping_np)
+        idx_cache = getattr(self, "_decode_idx_tensor_cache", None)
+        if idx_cache is not None and idx_cache[0] is idx_mapping_np:
+            idx_mapping = idx_cache[1]
+        else:
+            idx_mapping = torch.from_numpy(idx_mapping_np)
+            self._decode_idx_tensor_cache = (idx_mapping_np, idx_mapping)
         expanded_idx_mapping = idx_mapping
-        expanded_local_pos = torch.zeros(
-            num_reqs, dtype=torch.int32, device=self.device
+        position = None
+        single_decode = (
+            num_reqs == 1 and num_tokens == 1 and not batch_req_state.has_prefill
         )
-
-        cu_num_logits = torch.arange(
-            num_reqs + 1, dtype=torch.int32, device=self.device
-        )
-        cu_num_logits_np = cu_num_logits.numpy()
+        if single_decode:
+            if self._decode_cu_num_logits is None:
+                self._decode_expanded_local_pos = torch.zeros(
+                    1, dtype=torch.int32, device=self.device
+                )
+                self._decode_cu_num_logits = torch.arange(
+                    2, dtype=torch.int32, device=self.device
+                )
+                self._decode_cu_num_logits_np = self._decode_cu_num_logits.numpy()
+            expanded_local_pos = self._decode_expanded_local_pos
+            cu_num_logits = self._decode_cu_num_logits
+            cu_num_logits_np = self._decode_cu_num_logits_np
+        else:
+            expanded_local_pos = torch.zeros(
+                num_reqs, dtype=torch.int32, device=self.device
+            )
+            cu_num_logits = torch.arange(
+                num_reqs + 1, dtype=torch.int32, device=self.device
+            )
+            cu_num_logits_np = cu_num_logits.numpy()
 
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
         query_start_loc_np = query_start_loc.numpy()
-        query_start_loc_np[0] = 0
-        np.cumsum(num_scheduled_tokens, out=query_start_loc_np[1:])
+        if single_decode:
+            run_cache = getattr(self, "_single_decode_run_cache", None)
+            if run_cache is None or run_cache[0] is not self.input_buffers:
+                run_cache = (
+                    self.input_buffers,
+                    query_start_loc_np,
+                    self.input_buffers.positions.numpy(),
+                    self.input_buffers.seq_lens.numpy(),
+                    self.input_buffers.input_ids.numpy(),
+                    self.req_states.last_sampled_tokens.numpy(),
+                    self.req_states.num_computed_tokens_np,
+                    torch.zeros(1, dtype=torch.int64, device=self.device),
+                )
+                self._single_decode_run_cache = run_cache
+                self._single_decode_prewrite_ready = True
+            _, qsl_np, positions_np, seq_lens_np, input_ids_np, last_np,                 computed_np, logits_indices = run_cache
+            qsl_np[0] = 0
+            qsl_np[1] = 1
+            req_state_idx = int(idx_mapping_np[0])
+            position = int(computed_np[req_state_idx])
+            positions_np[0] = position
+            seq_lens_np[0] = position + 1
+            input_ids_np[0] = int(last_np[req_state_idx, 0])
+            logits_indices = run_cache[7]
+            seq_lens = self.input_buffers.seq_lens[:1]
+            fast_prefill = None
+        else:
+            query_start_loc_np[0] = 0
+            np.cumsum(num_scheduled_tokens, out=query_start_loc_np[1:])
 
-        if batch_req_state.has_prefill:
-            prepare_prefill_inputs(
-                self.input_buffers.input_ids,
-                self.req_states.next_prefill_tokens,
+            if batch_req_state.has_prefill:
+                prepare_prefill_inputs(
+                    self.input_buffers.input_ids,
+                    self.req_states.next_prefill_tokens,
+                    idx_mapping,
+                    query_start_loc,
+                    self.req_states.all_token_ids,
+                    self.req_states.prefill_len,
+                    self.req_states.num_computed_tokens,
+                )
+
+            prepare_pos_seq_lens(
                 idx_mapping,
                 query_start_loc,
-                self.req_states.all_token_ids,
-                self.req_states.prefill_len,
                 self.req_states.num_computed_tokens,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+            )
+            seq_lens = self.input_buffers.seq_lens[:num_reqs]
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len,
+                self.req_states.last_sampled_tokens[:, :0],
+                cu_num_logits,
+                num_reqs,
+                self.model_state.num_new_sampled_tokens_per_step,
             )
 
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
-        )
-        seq_lens = self.input_buffers.seq_lens[:num_reqs]
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len,
-            self.req_states.last_sampled_tokens[:, :0],
-            cu_num_logits,
-            num_reqs,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+            fast_prefill = None
+            if self.fast_prefill is not None:
+                fast_prefill = self.fast_prefill.prepare(
+                    logits_indices,
+                    cu_num_logits_np,
+                    batch_req_state.has_prefill,
+                )
 
-        fast_prefill = None
-        if self.fast_prefill is not None:
-            fast_prefill = self.fast_prefill.prepare(
-                logits_indices,
-                cu_num_logits_np,
-                batch_req_state.has_prefill,
-            )
+        if (
+            single_decode
+            and position is not None
+            and self.fast_prefill is None
+            and self.model_config.rswa_window is None
+        ):
+            cached_batch = getattr(self, "_single_decode_input_batch", None)
+            if cached_batch is not None and cached_batch[0] is batch_req_state:
+                cached_input = cached_batch[1]
+                cached_input.num_computed_tokens_np[0] = position
+                cached_input.has_structured_output_reqs = (
+                    scheduler_output.has_structured_output_requests
+                )
+                return cached_input
 
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
         prompt_lens = None
         if self.model_config.rswa_window is not None:
             prompt_lens = self.req_states.prompt_len[idx_mapping]
 
-        return InputBatch(
+        input_batch = InputBatch(
             req_ids=req_ids,
             num_reqs=num_reqs,
             num_reqs_after_padding=num_reqs,
@@ -895,10 +1075,43 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             prompt_lens=prompt_lens,
             fast_prefill=fast_prefill,
         )
+        if (
+            single_decode
+            and position is not None
+            and self.fast_prefill is None
+            and self.model_config.rswa_window is None
+        ):
+            self._single_decode_input_batch = (batch_req_state, input_batch)
+            self._fast_sample_mode = False
+            self._fast_greedy_sample_batch = None
+            self._fast_execute_active = False
+        return input_batch
 
     def prepare_attn(
         self, input_batch: InputBatch
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        cached_batch = getattr(self, "_single_decode_input_batch", None)
+        if (
+            cached_batch is not None
+            and cached_batch[1] is input_batch
+            and input_batch.num_tokens_after_padding == 1
+            and not self.vllm_config.cache_config.enable_prefix_caching
+        ):
+            run_cache = getattr(self, "_single_decode_run_cache", None)
+            req_state_idx = int(input_batch.idx_mapping_np[0])
+            if run_cache is not None:
+                position = int(run_cache[2][0])
+                fast = self.block_tables.fast_decode_gather_slots(
+                    req_state_idx=req_state_idx,
+                    position=position,
+                )
+            else:
+                fast = self.block_tables.fast_decode_gather_slots(
+                    input_batch.idx_mapping,
+                    input_batch.positions,
+                )
+            if fast is not None:
+                return fast
         block_tables = self.block_tables.gather_block_tables(
             input_batch.idx_mapping,
             num_reqs_padded=input_batch.num_reqs_after_padding,
@@ -933,6 +1146,11 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        greedy = getattr(self, "_greedy_lm_head", None)
+        if greedy is not None:
+            fast = greedy.try_sample(self, hidden_states, input_batch, grammar_output)
+            if fast is not None:
+                return fast
         sample_hidden_states = hidden_states[input_batch.logits_indices]
         logits = self.model.compute_logits(sample_hidden_states)
 
@@ -993,6 +1211,66 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
+    def _execute_single_decode_fast(self, scheduler_output):
+        cached_batch = self._single_decode_input_batch
+        input_batch = cached_batch[1]
+        self._single_decode_prewritten = False
+        input_batch.has_structured_output_reqs = False
+        run_cache = self._single_decode_run_cache
+        req_state_idx = int(input_batch.idx_mapping_np[0])
+        position = int(run_cache[2][0])
+        fast_blocks = self.block_tables.fast_decode_gather_slots(
+            req_state_idx=req_state_idx,
+            position=position,
+        )
+        if fast_blocks is None:
+            return None
+        block_tables, slot_mappings = fast_blocks
+        model_state = self.model_state
+        if getattr(model_state, "prefix_caching", False):
+            model_state.preprocess_state(
+                input_batch,
+                block_tables,
+                self.kv_cache_config,
+                self.req_states.num_computed_tokens,
+            )
+        attn_metadata = model_state.prepare_attn(
+            input_batch,
+            block_tables,
+            slot_mappings,
+            self.attn_groups,
+            self.kv_cache_config,
+        )
+        slot_mappings_by_layer = self._slot_maps_by_layer_cache[1]
+        model_inputs = self._model_inputs_cache[1]
+        batch_descriptor = self._batch_descriptor_cache[1]
+        forward_plan = self._forward_plan_cache[1]
+        pacc_step = (
+            use_forward_plan(forward_plan) if envs.VLLM_PACC else nullcontext()
+        )
+        with set_forward_context(
+            attn_metadata,
+            self.vllm_config,
+            num_tokens=input_batch.num_tokens_after_padding,
+            num_tokens_across_dp=None,
+            batch_descriptor=batch_descriptor,
+            slot_mapping=slot_mappings_by_layer,
+            skip_compiled=False,
+            is_padding=input_batch.is_padding,
+        ), pacc_step:
+            self.kv_connector.pre_forward(scheduler_output, input_batch)
+            model_output = self.model(**model_inputs)
+        self.kv_connector.finish_forward()
+        assert self.is_last_pp_rank
+        assert isinstance(model_output, torch.Tensor)
+        self.execute_model_state = ExecuteModelState(
+            input_batch=input_batch,
+            hidden_states=model_output,
+            finished_req_ids=scheduler_output.finished_req_ids,
+            ec_connector_output=None,
+        )
+        return None
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -1004,11 +1282,40 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        if (
+            not dummy_run
+            and self.parallel_config.world_size == 1
+            and not self.use_pp
+            and not self.uses_inputs_embeds
+            and not self.is_encoder_decoder
+            and getattr(self, "_fast_execute_active", False)
+            and getattr(scheduler_output, "_fast_decode", False)
+            and scheduler_output.total_num_scheduled_tokens == 1
+            and len(scheduler_output.num_scheduled_tokens) == 1
+            and self.execute_model_state is None
+            and not scheduler_output.scheduled_new_reqs
+            and not scheduler_output.finished_req_ids
+            and not scheduler_output.preempted_req_ids
+            and getattr(self, "_model_inputs_cache", None) is not None
+            and self._model_inputs_cache[0] is self._single_decode_input_batch[1]
+            and getattr(self, "_slot_maps_by_layer_cache", None) is not None
+            and getattr(self, "_batch_descriptor_cache", None) is not None
+            and getattr(self, "_forward_plan_cache", None) is not None
+            and self._forward_plan_cache[0] is self._single_decode_input_batch[1]
+        ):
+            fast_out = self._execute_single_decode_fast(scheduler_output)
+            if fast_out is None and self.execute_model_state is not None:
+                return None
         if not dummy_run:
-            self.update_pp_decode_requests()
-            self.finish_requests(scheduler_output)
-            self.free_states(scheduler_output)
-            self.add_requests(scheduler_output)
+            self._fast_execute_active = False
+            if self.pp_handler is not None:
+                self.update_pp_decode_requests()
+            if scheduler_output.finished_req_ids or scheduler_output.preempted_req_ids:
+                self.finish_requests(scheduler_output)
+            if self.encoder_cache is not None:
+                self.free_states(scheduler_output)
+            if scheduler_output.scheduled_new_reqs:
+                self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
             if self.encoder_cache is not None:
                 # add_requests initializes RoPE positions from CPU metadata first.
@@ -1023,13 +1330,16 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
         num_reqs = len(scheduler_output.num_scheduled_tokens)
         num_tokens = scheduler_output.total_num_scheduled_tokens
-        _, num_tokens_across_dp, _ = coordinate_batch_across_dp(
-            num_tokens_unpadded=num_tokens,
-            num_tokens_padded=num_tokens,
-            allow_microbatching=False,
-            parallel_config=self.parallel_config,
-            cudagraph_mode=0,
-        )
+        if self.parallel_config.world_size == 1:
+            num_tokens_across_dp = None
+        else:
+            _, num_tokens_across_dp, _ = coordinate_batch_across_dp(
+                num_tokens_unpadded=num_tokens,
+                num_tokens_padded=num_tokens,
+                allow_microbatching=False,
+                parallel_config=self.parallel_config,
+                cudagraph_mode=0,
+            )
         num_active_loras = 0
         if dummy_run:
             input_batch = InputBatch.make_dummy(
@@ -1077,9 +1387,17 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         slot_mappings_by_layer = None
         if not (dummy_run and skip_attn_for_dummy_run):
             assert block_tables is not None and slot_mappings is not None
-            slot_mappings_by_layer = build_slot_mappings_by_layer(
-                slot_mappings, self.kv_cache_config
-            )
+            slot_cache = getattr(self, "_slot_maps_by_layer_cache", None)
+            if slot_cache is not None and slot_cache[0] is slot_mappings:
+                slot_mappings_by_layer = slot_cache[1]
+            else:
+                slot_mappings_by_layer = build_slot_mappings_by_layer(
+                    slot_mappings, self.kv_cache_config
+                )
+                self._slot_maps_by_layer_cache = (
+                    slot_mappings,
+                    slot_mappings_by_layer,
+                )
             attn_metadata = self.model_state.prepare_attn(
                 input_batch,
                 block_tables,
@@ -1107,13 +1425,36 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
                 input_ids = None
 
-        model_inputs: dict[str, Any] = {
-            "input_ids": input_ids,
-            "positions": input_batch.positions,
-            "inputs_embeds": inputs_embeds,
-            "intermediate_tensors": None,
-            **self.model_state.prepare_inputs(input_batch, self.req_states),
-        }
+        rope_state = self.model_state.rope_state
+        if (
+            inputs_embeds is None
+            and self.is_first_pp_rank
+            and not self.uses_inputs_embeds
+            and (
+                rope_state is None
+                or getattr(self, "_mrope_positions_prewritten", False)
+            )
+        ):
+            model_inputs_cache = getattr(self, "_model_inputs_cache", None)
+            if model_inputs_cache is not None and model_inputs_cache[0] is input_batch:
+                model_inputs = model_inputs_cache[1]
+            else:
+                model_inputs = {
+                    "input_ids": input_ids,
+                    "positions": input_batch.positions,
+                    "inputs_embeds": None,
+                    "intermediate_tensors": None,
+                    **self.model_state.prepare_inputs(input_batch, self.req_states),
+                }
+                self._model_inputs_cache = (input_batch, model_inputs)
+        else:
+            model_inputs = {
+                "input_ids": input_ids,
+                "positions": input_batch.positions,
+                "inputs_embeds": inputs_embeds,
+                "intermediate_tensors": None,
+                **self.model_state.prepare_inputs(input_batch, self.req_states),
+            }
         if not self.is_first_pp_rank:
             if not requires_raw_input_tokens(self.model):
                 model_inputs["input_ids"] = None
@@ -1134,15 +1475,29 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         skip_compiled = bool(
             self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs
         )
-        batch_descriptor = BatchDescriptor(
-            num_tokens=input_batch.num_tokens_after_padding,
-            num_active_loras=num_active_loras,
+        descriptor_key = (
+            input_batch.num_tokens_after_padding,
+            num_active_loras,
         )
-        pacc_step = (
-            use_forward_plan(ForwardPlan.from_batch(input_batch))
-            if envs.VLLM_PACC and not dummy_run
-            else nullcontext()
-        )
+        descriptor_cache = getattr(self, "_batch_descriptor_cache", None)
+        if descriptor_cache is not None and descriptor_cache[0] == descriptor_key:
+            batch_descriptor = descriptor_cache[1]
+        else:
+            batch_descriptor = BatchDescriptor(
+                num_tokens=input_batch.num_tokens_after_padding,
+                num_active_loras=num_active_loras,
+            )
+            self._batch_descriptor_cache = (descriptor_key, batch_descriptor)
+        if envs.VLLM_PACC and not dummy_run:
+            plan_cache = getattr(self, "_forward_plan_cache", None)
+            if plan_cache is not None and plan_cache[0] is input_batch:
+                forward_plan = plan_cache[1]
+            else:
+                forward_plan = ForwardPlan.from_batch(input_batch)
+                self._forward_plan_cache = (input_batch, forward_plan)
+            pacc_step = use_forward_plan(forward_plan)
+        else:
+            pacc_step = nullcontext()
         with set_forward_context(
             attn_metadata,
             self.vllm_config,
@@ -1175,13 +1530,94 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
         return output_intermediate_tensors
 
+    def _sample_single_greedy_fast(self, model_state):
+        self._mrope_positions_prewritten = False
+        input_batch = model_state.input_batch
+        winners = self._greedy_lm_head.try_winner(
+            self, model_state.hidden_states, input_batch, None
+        )
+        if winners is None:
+            self._fast_sample_mode = False
+            self._mrope_positions_prewritten = False
+            return None
+        self.execute_model_state = None
+        sampled_token_ids = winners.tolist()
+        token_id = sampled_token_ids[0][0]
+        kv_connector_output = self.kv_connector.post_forward(
+            model_state.finished_req_ids
+        )
+        fast_cache = getattr(self, "_sample_fast_cache", None)
+        if fast_cache is not None and fast_cache[0] is input_batch:
+            fn = fast_cache[1]
+            base_ptrs = fast_cache[2]
+            mrope = fast_cache[3]
+            cached_ptr = fast_cache[4]
+            cached_req = fast_cache[5]
+        else:
+            state_cache = self._decode_state_c
+            fn, base_ptrs, _, _, _, mrope, cached_ref, cached_ptr, cached_req = state_cache
+            if cached_ref is not input_batch:
+                cached_ref = input_batch
+                cached_ptr = int(
+                    self._single_decode_input_batch[1].num_computed_tokens_np.ctypes.data
+                )
+                cached_req = int(input_batch.idx_mapping_np[0])
+                state_cache[6] = cached_ref
+                state_cache[7] = cached_ptr
+                state_cache[8] = cached_req
+            self._sample_fast_cache = (
+                input_batch,
+                fn,
+                base_ptrs,
+                mrope,
+                cached_ptr,
+                cached_req,
+            )
+        fn(
+            base_ptrs[0],
+            base_ptrs[1],
+            base_ptrs[2],
+            base_ptrs[3],
+            base_ptrs[4],
+            base_ptrs[5],
+            base_ptrs[6],
+            base_ptrs[7],
+            base_ptrs[8],
+            base_ptrs[9],
+            cached_ptr,
+            mrope[0],
+            mrope[1],
+            mrope[2],
+            mrope[3],
+            mrope[4],
+            cached_req,
+            token_id,
+        )
+        self._single_decode_prewritten = True
+        self._mrope_positions_prewritten = mrope[0] != 0
+        self._fast_execute_active = True
+        model_runner_output = ModelRunnerOutput(
+            req_ids=input_batch.req_ids,
+            sampled_token_ids=sampled_token_ids,
+            prompt_logprobs_dict={},
+            prompt_token_id_logprobs_dict={},
+        )
+        model_runner_output.kv_connector_output = kv_connector_output
+        model_runner_output.ec_connector_output = model_state.ec_connector_output
+        return model_runner_output
+
     @torch.inference_mode()
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> ModelRunnerOutput | None:
         if self.execute_model_state is None:
             return None
-
+        self._fast_execute_active = False
+        if getattr(self, "_fast_sample_mode", False):
+            fast_output = self._sample_single_greedy_fast(self.execute_model_state)
+            if fast_output is not None:
+                return fast_output
+        self._mrope_positions_prewritten = False
         input_batch = self.execute_model_state.input_batch
         hidden_states = self.execute_model_state.hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
@@ -1198,6 +1634,207 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
 
         assert hidden_states is not None
+        greedy = getattr(self, "_greedy_lm_head", None)
+        fast_sample_batch = getattr(self, "_fast_greedy_sample_batch", None)
+        if (
+            greedy is not None
+            and grammar_output is None
+            and self.pp_handler is None
+            and (
+                fast_sample_batch is input_batch
+                or (
+                    input_batch.num_reqs == 1
+                    and input_batch.num_tokens == 1
+                    and not input_batch.has_prefill
+                    and not self.prompt_logprobs_worker.in_progress_prompt_logprobs
+                    and not self.prompt_logprobs_worker.token_id_scores
+                )
+            )
+        ):
+            winners = greedy.try_winner(
+                self, hidden_states, input_batch, grammar_output
+            )
+            if winners is not None:
+                self._fast_greedy_sample_batch = input_batch
+                sampled_token_ids = winners.tolist()
+                kv_connector_output = self.kv_connector.post_forward(
+                    finished_req_ids
+                )
+                if self.sampler.penalties_state.output_bin_counts is None:
+                    state = self.req_states
+                    run_cache = getattr(self, "_single_decode_run_cache", None)
+                    cached_batch = getattr(self, "_single_decode_input_batch", None)
+                    lib = _fast_decode_lib()
+                    if (
+                        lib is not None
+                        and hasattr(lib, "decode_state_step")
+                        and run_cache is not None
+                        and cached_batch is not None
+                        and cached_batch[1] is input_batch
+                        and getattr(self, "_single_decode_prewrite_ready", False)
+                    ):
+                        token_id = sampled_token_ids[0][0]
+                        req_state_idx = int(input_batch.idx_mapping_np[0])
+                        (
+                            _,
+                            qsl_np,
+                            positions_np,
+                            seq_lens_np,
+                            input_ids_np,
+                            _,
+                            computed_np,
+                            _,
+                        ) = run_cache
+                        state_cache = getattr(self, "_decode_state_c",
+                                              None)
+                        if state_cache is None:
+                            import ctypes
+
+                            total_np = state.total_len.numpy()
+                            all_ids_np = state.all_token_ids.numpy()
+                            last_np = state.last_sampled_tokens.numpy()
+                            ptrs = (
+                                int(total_np.ctypes.data),
+                                int(all_ids_np.ctypes.data),
+                                int(all_ids_np.strides[0] // 4),
+                                int(last_np.ctypes.data),
+                                int(last_np.strides[0] // 8),
+                                int(computed_np.ctypes.data),
+                                int(qsl_np.ctypes.data),
+                                int(positions_np.ctypes.data),
+                                int(seq_lens_np.ctypes.data),
+                                int(input_ids_np.ctypes.data),
+                            )
+                            rope_state = getattr(self.model_state, "rope_state", None)
+                            if rope_state is not None:
+                                mrope = (
+                                    int(rope_state.positions.data_ptr()),
+                                    int(rope_state.prefill_delta.data_ptr()),
+                                    int(rope_state.num_dims),
+                                    int(rope_state.positions.stride(0)),
+                                    int(rope_state.positions.stride(1)),
+                                )
+                            else:
+                                mrope = (0, 0, 0, 0, 0)
+                            state_cache = [
+                                lib.decode_state_step,
+                                ptrs,
+                                total_np,
+                                all_ids_np,
+                                last_np,
+                                mrope,
+                                input_batch,
+                                int(cached_batch[1].num_computed_tokens_np.ctypes.data),
+                                req_state_idx,
+                            ]
+                            self._decode_state_c = state_cache
+                            lib.decode_state_step.argtypes = [
+                                ctypes.c_longlong
+                            ] * 18
+                        fn, base_ptrs, _, _, _, mrope, cached_ref, cached_ptr, cached_req = state_cache
+                        if cached_ref is not input_batch:
+                            cached_ref = input_batch
+                            cached_ptr = int(
+                                cached_batch[1].num_computed_tokens_np.ctypes.data
+                            )
+                            cached_req = req_state_idx
+                            state_cache[6] = cached_ref
+                            state_cache[7] = cached_ptr
+                            state_cache[8] = cached_req
+                        fn(
+                            base_ptrs[0],
+                            base_ptrs[1],
+                            base_ptrs[2],
+                            base_ptrs[3],
+                            base_ptrs[4],
+                            base_ptrs[5],
+                            base_ptrs[6],
+                            base_ptrs[7],
+                            base_ptrs[8],
+                            base_ptrs[9],
+                            cached_ptr,
+                            mrope[0],
+                            mrope[1],
+                            mrope[2],
+                            mrope[3],
+                            mrope[4],
+                            cached_req,
+                            token_id,
+                        )
+                        self._single_decode_prewritten = True
+                        self._mrope_positions_prewritten = mrope[0] != 0
+                        self._fast_execute_active = True
+                        self._fast_sample_mode = True
+                        self._fast_greedy_sample_batch = input_batch
+                    else:
+                        post_cache = getattr(self, "_single_post_cache", None)
+                        if post_cache is None:
+                            post_cache = (
+                                state.total_len.numpy(),
+                                state.all_token_ids.numpy(),
+                                state.last_sampled_tokens.numpy(),
+                                state.num_computed_tokens.numpy(),
+                                run_cache,
+                            )
+                            self._single_post_cache = post_cache
+                        total_np, all_ids_np, last_np, computed_np, run_cache = post_cache
+                        req_state_idx = int(input_batch.idx_mapping_np[0])
+                        if req_state_idx >= 0:
+                            token_id = int(winners.numpy()[0, 0])
+                            total_len = int(total_np[req_state_idx])
+                            last_np[req_state_idx, 0] = token_id
+                            total_np[req_state_idx] = total_len + 1
+                            all_ids_np[req_state_idx, total_len] = token_id
+                            computed_np[req_state_idx] += 1
+                            if (
+                                run_cache is not None
+                                and cached_batch is not None
+                                and cached_batch[1] is input_batch
+                            ):
+                                (
+                                    _,
+                                    qsl_np,
+                                    positions_np,
+                                    seq_lens_np,
+                                    input_ids_np,
+                                    _,
+                                    computed_np2,
+                                    _,
+                                ) = run_cache
+                                next_position = int(computed_np2[req_state_idx])
+                                qsl_np[0] = 0
+                                qsl_np[1] = 1
+                                positions_np[0] = next_position
+                                seq_lens_np[0] = next_position + 1
+                                input_ids_np[0] = token_id
+                                cached_input = cached_batch[1]
+                                cached_input.num_computed_tokens_np[0] = next_position
+                                self._single_decode_prewritten = True
+                else:
+                    counts = getattr(greedy, "_count_tensors", None)
+                    if counts is None:
+                        num_sampled = torch.ones(1, dtype=torch.int32)
+                        num_rejected = torch.zeros(1, dtype=torch.int32)
+                        counts = (num_sampled, num_rejected)
+                        greedy._count_tensors = counts
+                    else:
+                        num_sampled, num_rejected = counts
+                    self.postprocess_sampled(
+                        input_batch.idx_mapping,
+                        winners,
+                        num_sampled,
+                        num_rejected,
+                        input_batch.query_start_loc,
+                    )
+                model_runner_output = ModelRunnerOutput(
+                    req_ids=input_batch.req_ids,
+                    sampled_token_ids=sampled_token_ids,
+                    prompt_logprobs_dict={},
+                    prompt_token_id_logprobs_dict={},
+                )
+                model_runner_output.kv_connector_output = kv_connector_output
+                model_runner_output.ec_connector_output = ec_connector_output
+                return model_runner_output
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
@@ -1211,22 +1848,30 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             )
 
         assert self.prompt_logprobs_worker is not None
-        prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
-            self.model.compute_logits,
-            hidden_states,
-            input_batch,
-            self.req_states.all_token_ids,
-            self.req_states.num_computed_tokens,
-            self.req_states.prompt_len_np,
-        )
-        prompt_token_id_logprobs_dict = (
-            self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
-                self.model.compute_logits,
-                hidden_states,
-                input_batch,
-                self.req_states.prompt_len_np,
+        if self.prompt_logprobs_worker.in_progress_prompt_logprobs:
+            prompt_logprobs_dict = (
+                self.prompt_logprobs_worker.compute_prompt_logprobs(
+                    self.model.compute_logits,
+                    hidden_states,
+                    input_batch,
+                    self.req_states.all_token_ids,
+                    self.req_states.num_computed_tokens,
+                    self.req_states.prompt_len_np,
+                )
             )
-        )
+        else:
+            prompt_logprobs_dict = {}
+        if self.prompt_logprobs_worker.token_id_scores:
+            prompt_token_id_logprobs_dict = (
+                self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
+                    self.model.compute_logits,
+                    hidden_states,
+                    input_batch,
+                    self.req_states.prompt_len_np,
+                )
+            )
+        else:
+            prompt_token_id_logprobs_dict = {}
 
         sampled_token_ids = sampler_output.sampled_token_ids.tolist()
         num_sampled_list = num_sampled.tolist()
