@@ -156,3 +156,24 @@ vLLM 服务本身提供 OpenAI 兼容 API，不内置 llama-server 那样的聊�
 干净 EVB2A 环境可用 [`tools/deploy-evb2a.sh`](../tools/deploy-evb2a.sh) 从源码构建；
 按顺序应用功能 patch 时设置 `PATCH_DIR=/path/to/patches`，例如
 `PATCH_DIR=$PWD/../patches-rvv-pacc-20261224 ./tools/deploy-evb2a.sh all`。
+
+## 性能测试脚本
+
+离线 Qwen3.6 基准脚本已随仓库提供：
+
+- `benchmarks/qwen36/bench-qwen36-evb2-offline.sh`：多上下文/并发 phase 基准（矩阵、单 case、`--context-matrix`）
+- `benchmarks/qwen36/bench_decode.sh`：单流 512 输入 + 32 decode 延迟测试
+- `external_validation/run_smoke.sh` / `run_ppl.sh` / `run_cli.sh`：一键启动服务并执行 smoke、PPL、CLI 验证
+
+用法示例：
+
+```bash
+EVB2_MODEL_DIR=/path/to/Qwen3.6-35B-A3B-BF16 \
+  bash benchmarks/qwen36/bench-qwen36-evb2-offline.sh \
+  --llama-batched-bench --greedy -npp 512,1024,2048,4096 -ntg 128 -npl 1,2,4
+
+EVB2_MODEL_DIR=/path/to/Qwen3.6-35B-A3B-BF16 \
+  bash benchmarks/qwen36/bench_decode.sh
+
+MODEL=/path/to/Qwen3.6-35B-A3B-BF16 external_validation/run_ppl.sh
+```
