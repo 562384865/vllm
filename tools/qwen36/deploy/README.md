@@ -2,16 +2,18 @@
 
 The unified PACC library is built from two external source trees:
 
-- `llama-library` base commit `1905175f58c88e5b374aae2206b4a0d46cf3217a`
-  plus `llama-library-unified-async.patch`
+- `llama-library` branch `unified-addr-async`, commit
+  `adc63da5ee86b65c1338bb64f654feb7b490f66b` (base `1905175` plus unified async changes).
+  No local patch is required.
 - `runtime` commit `f78a64300c5093042800b27a75d0b0f93590f5c4`
   (`runtime/pacc` provides `pacc_control.c` and the kernel-submit runtime)
 
-Apply the library patch:
+Check out the exact commits before building:
 
 ```bash
-git -C /path/to/unified_addr_space/llama-library apply \
-  "$(git rev-parse --show-toplevel)/tools/qwen36/deploy/patches/llama-library-unified-async.patch"
+git clone -b unified-addr-async https://github.com/562384865/llama-library.git \
+  /path/to/llama-library
+git -C /path/to/llama-library checkout adc63da5ee86b65c1338bb64f654feb7b490f66b
 ```
 
 Build the PIC static library:

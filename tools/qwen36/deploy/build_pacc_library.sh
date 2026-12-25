@@ -2,8 +2,7 @@
 # Build the PIC unified-address-space PACC static library used by vLLM RISC-V.
 #
 # Requires:
-#   LLAMA_LIBRARY_DIR  llama-library checkout at 1905175 with
-#                      patches/llama-library-unified-async.patch applied
+#   LLAMA_LIBRARY_DIR  llama-library checkout at unified-addr-async (adc63da)
 #   PACC_RUNTIME_DIR   unified_addr_space/runtime/pacc checkout at f78a643
 #   OUT                output directory (default: current directory)
 #   CLANG / AR         RISC-V-capable clang and archiver
