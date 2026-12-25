@@ -1,0 +1,791 @@
+diff --git a/include/pacc_matmul.h b/include/pacc_matmul.h
+index cac4b8e..1fd4307 100644
+--- a/include/pacc_matmul.h
++++ b/include/pacc_matmul.h
+@@ -61,6 +61,8 @@ enum pacc_cmd_status {
+ 
+ typedef struct {
+     int64_t tile_size;
++    int64_t tile_q_size;
++    int64_t tile_kv_size;
+     int64_t tile_index;
+     int64_t qtile_offset;
+     int64_t tile_kv_tile;
+@@ -128,6 +130,10 @@ pacc_error_t pacc_mul_mat_f16(int m, int n, int k, const uint16_t *A, int lda, c
+ 
+ pacc_error_t pacc_mul_mat_bf16(int m, int n, int k, const uint16_t *A, int lda, const uint16_t *B, int ldb, float *C, int ldc, int pacc_fd, create_bo *bo_a, create_bo *bo_b, create_bo *bo_c, off_t slice_b_offset, pacc_msg_t *msg_ptr, create_bo *bo_msg);
+ 
++pacc_error_t pacc_mul_mat_bf16_async(int m, int n, int k, const uint16_t *A, int lda, const uint16_t *B, int ldb, float *C, int ldc, int pacc_fd, pacc_msg_t *msg_ptr, unsigned long *handle_out);
++
++pacc_error_t pacc_wait_async(int pacc_fd, unsigned long handle);
++
+ pacc_error_t pacc_mul_mat_fp32(int m, int n, int k, const uint32_t *A, int lda, const uint32_t *B, int ldb, float *C, int ldc, int pacc_fd, create_bo *bo_a, create_bo *bo_b, create_bo *bo_c, off_t slice_b_offset, pacc_msg_t *msg_ptr, create_bo *bo_msg);
+ 
+ pacc_error_t pacc_mul_mat_pack_bf16(int m, int n, int k, const uint16_t *A, int lda, const uint16_t *B, int ldb, float *C, int ldc, int pacc_fd, create_bo *bo_a, create_bo *bo_b, create_bo *bo_c, off_t slice_b_offset, pacc_msg_t *msg_ptr, create_bo *bo_msg);
+diff --git a/src/pacc_gemm.c b/src/pacc_gemm.c
+index 8e7f9c1..adb223d 100644
+--- a/src/pacc_gemm.c
++++ b/src/pacc_gemm.c
+@@ -1367,10 +1367,11 @@ static void pacc_gemm_1tm1tn_a1b01_f16c_f16_f32_xsfmm32a16f(
+       : "vtype", "vl", "memory");
+ }
+ 
+-/* Process a tm x tn tile of c. tm and tn must be <= TE. */
++/* Process a tm x tn tile of c. tm and tn must be <= TE.
++ * Computes c = scale * ((accum ? mask : 0) + a * b). */
+ static void pacc_gemm_1tm1tn_a1b01_f16c_f16_f32_with_add_mask_xsfmm32a16f(
+     size_t tm, size_t tn, size_t k, const _Float16 *a, size_t csa,
+-    const _Float16 *b, size_t rsb, float *c, size_t rsc, bool accum, size_t pattern, float *mask, size_t rsm, size_t mask_pattern) {
++    const _Float16 *b, size_t rsb, float *c, size_t rsc, bool accum, size_t pattern, float *mask, size_t rsm, size_t mask_pattern, const float scale) {
+   if (tm == 0 || tn == 0) {
+     return;
+   }
+@@ -1473,27 +1474,37 @@ static void pacc_gemm_1tm1tn_a1b01_f16c_f16_f32_with_add_mask_xsfmm32a16f(
+                      "v10", "v11", "v12", "v13", "v14", "v15", "vtype", "vl",
+                      "memory");
+ 
+-  /* Store tile to memory. */
++  /* Fuse the scalar into the store: move each tile row to v0, multiply by
++   * scale, then write it as f32. e32/w1 matches the RVV f32 ops below,
++   * while the MMA above still uses the e16/w2 data path. */
+   size_t mt0_store = mt0;
+   float *c00_store = c00;
+   i = 0;
+   __asm__ volatile(
+-      "sf.vsettnt x0, %[tn], e16, w2\n"
++      "sf.vsettnt x0, %[tn], e32, w1\n"
+ 
+       "0:\n"
+       "addi %[i], %[i], 1\n"
+-      "sf.vste32 %[mt0], (%[c00])\n"
++      "sf.vtmv.v.t v0, %[mt0]\n"
+       "add %[mt0], %[mt0], %[kRowInc]\n"
++      "vfmul.vf v0, v0, %[scale]\n"
++      "vse32.v v0, (%[c00])\n"
+       "add %[c00], %[c00], %[sc]\n"
+       "bltu %[i], %[tm], 0b\n"
+ 
+       "sf.vtdiscard"
+       : [mt0] "+&r"(mt0_store), [c00] "+&r"(c00_store), [i] "+&r"(i)
+       : [kRowInc] "rI"(kRowInc), [sc] "r"(rsc * sizeof(float)), [tm] "r"(row_len),
+-        [tn] "r"(col_len)
+-      : "vtype", "vl", "memory");
++        [tn] "r"(col_len), [scale] "f"(scale)
++      : "v0", "vtype", "vl", "memory");
+ }
+ 
++
++
++/* Process 4 (= 2 x 2) contiguous tm x tn tiles of c.
++ * tm and tn must be <= TE.
++ */
++
+ /* Process 4 (= 2 x 2) contiguous tm x tn tiles of c.
+  * tm and tn must be <= TE.
+  */
+@@ -6095,7 +6106,7 @@ void pacc_gemm_a1b01_f16pc_f16cp_f32_4th_tail_with_add_mask_xsfmm32a16f(
+ 	// printf("error 1tm1tn ith:%d,im:%d,in:%d,tm:%d,tn:%d\n",ith, (im+ith),in,tm,tn);
+         pacc_gemm_1tm1tn_a1b01_f16c_f16_f32_with_add_mask_xsfmm32a16f(
+             tm, tn, k, a_pack + (im + ith) * rsa1, ete, b_pack + in * csb1, ete,
+-            c_pack + (im + ith) * rsc1 + in * csc1, rsc0, accum, pattern, mask+(im + ith) * rsm1 + in * csm1, rsm0, mask_pattern);
++            c_pack + (im + ith) * rsc1 + in * csc1, rsc0, accum, pattern, mask+(im + ith) * rsm1 + in * csm1, rsm0, mask_pattern, scale);
+       }
+     }
+   }
+@@ -6129,7 +6140,7 @@ void pacc_gemm_a1b01_f16pc_f16cp_f32_4th_tail_with_add_mask_xsfmm32a16f(
+ 	// printf("error 1tm1tn ith:%d,im:%d,in:%d,tm:%d,tn:%d\n",ith, im+ith,in,tm,tn);
+         pacc_gemm_1tm1tn_a1b01_f16c_f16_f32_with_add_mask_xsfmm32a16f(
+           tm, tn, k, a_pack + (im + ith) * rsa1, ete, b_pack + in * csb1, ete,
+-          c_pack + (im + ith) * rsc1 + in * csc1, rsc0, accum, pattern, mask+(im + ith) * rsm1 + in * csm1, rsm0, mask_pattern); 
++          c_pack + (im + ith) * rsc1 + in * csc1, rsc0, accum, pattern, mask+(im + ith) * rsm1 + in * csm1, rsm0, mask_pattern, scale); 
+       }
+     }
+   }
+@@ -6148,7 +6159,7 @@ void pacc_gemm_a1b01_f16pc_f16cp_f32_4th_tail_with_add_mask_xsfmm32a16f(
+ 	  // printf("error 1tm1tn ith:%d,im:%d,in:%d,tm:%d,tn:%d\n",ith, im,in+ith,tm,tn);
+ 	  pacc_gemm_1tm1tn_a1b01_f16c_f16_f32_with_add_mask_xsfmm32a16f(
+             tm, tn, k, a_pack + im * rsa1, ete, b_pack + (in + ith) * csb1, ete,
+-            c_pack + im * rsc1 + (in + ith) * csc1, rsc0, accum, pattern, mask + im * rsm1 + (in + ith) * csm1, rsm0, mask_pattern);
++            c_pack + im * rsc1 + (in + ith) * csc1, rsc0, accum, pattern, mask + im * rsm1 + (in + ith) * csm1, rsm0, mask_pattern, scale);
+       }
+     }
+   }
+diff --git a/src/pacc_library.c b/src/pacc_library.c
+index 4cfe060..162529c 100644
+--- a/src/pacc_library.c
++++ b/src/pacc_library.c
+@@ -211,6 +211,83 @@ pacc_error_t pacc_mul_mat_bf16(int m, int n, int k, const uint16_t *A, int lda,
+     return pacc_mul_mat_ioctl(PACC_MUL_MAT_BF16, m, n, k, A, lda, B, ldb, C, ldc, pacc_fd, msg_ptr);
+ }
+ 
++
++// Launch a BF16 matmul without waiting for completion. The caller must supply
++// a persistent message buffer that remains valid until pacc_wait_async().
++static pacc_error_t pacc_mul_mat_ioctl_async(
++    enum pacc_cmd_type cmd_type,
++    int m, int n, int k,
++    const uint16_t *A, int lda,
++    const uint16_t *B, int ldb,
++    float *C, int ldc,
++    int pacc_fd,
++    pacc_msg_t *msg_ptr,
++    unsigned long *handle_out) {
++    if (!msg_ptr || !handle_out)
++        return paccErrorInvalidValue;
++    if (((unsigned long)C) % PACC_DATA_ALIGN) {
++        fprintf(stderr, "ERROR: make the data 64 bytes algned: pacc %d cmd %d A %lx B %lx C %lx\n", pacc_fd, cmd_type, (unsigned long)A, (unsigned long)B, (unsigned long)C);
++        return paccErrorInvalidValue;
++    }
++    if (pacc_fd < 0 || pacc_fd >= 4) {
++        fprintf(stderr, "Error: Invalid pacc_fd (%d). Use pacc_device_open() first.\n", pacc_fd);
++        return paccErrorInvalidValue;
++    }
++    const struct pacc *pacc = gpacc[pacc_fd];
++    if (!pacc) {
++        fprintf(stderr, "Error: Invalid pacc_fd (%d). Use pacc_device_open() first.\n", pacc_fd);
++        return paccErrorInvalidValue;
++    }
++    prepare_message(msg_ptr, cmd_type, pacc_fd, m, n, k, lda, ldb, ldc, A, B, C);
++    pacc_error_t result = paccSuccess;
++    unsigned long handle = 0;
++    switch (cmd_type) {
++    case PACC_MUL_MAT_BF16:
++        handle = pacc_launch_kernel_nowait(pacc, run_mul_mat_4tm4tn_bf16, 0, msg_ptr, 0);
++        break;
++    case PACC_MUL_MAT_PACK_BF16:
++        handle = pacc_launch_kernel_nowait(pacc, run_mul_mat_4tm4tn_bf16, 0, msg_ptr, 1);
++        break;
++    case PACC_MUL_MAT_FP32:
++        handle = pacc_launch_kernel_nowait(pacc, run_mul_mat_4tm4tn_fp32, 0, msg_ptr);
++        break;
++    case PACC_SWIGLU_FP32_TO_BF16:
++        handle = pacc_launch_kernel_nowait(pacc, run_swiglu_fp32_to_bf16, 0, msg_ptr);
++        break;
++    case PACC_MUL_MAT_F32F16Q80:
++        handle = pacc_launch_kernel_nowait(pacc, run_mul_mat_4tm4tn_f32f16q80, 0, msg_ptr);
++        break;
++    case PACC_MUL_MAT_F32F16Q40:
++        handle = pacc_launch_kernel_nowait(pacc, run_mul_mat_4tm4tn_f32f16q40, 0, msg_ptr);
++        break;
++    default:
++        result = paccErrorInvalidValue;
++        break;
++    }
++    *handle_out = handle;
++    return result;
++}
++
++pacc_error_t pacc_mul_mat_bf16_async(int m, int n, int k, const uint16_t *A, int lda, const uint16_t *B, int ldb, float *C, int ldc, int pacc_fd, pacc_msg_t *msg_ptr, unsigned long *handle_out) {
++    CHECK_PARAMS(m > 0 && n > 0 && k > 0, paccErrorInvalidValue);
++    CHECK_PARAMS(A != NULL && B != NULL && C != NULL, paccErrorInvalidValue);
++    return pacc_mul_mat_ioctl_async(PACC_MUL_MAT_BF16, m, n, k, A, lda, B, ldb, C, ldc, pacc_fd, msg_ptr, handle_out);
++}
++
++pacc_error_t pacc_wait_async(int pacc_fd, unsigned long handle) {
++    if (pacc_fd < 0 || pacc_fd >= 4) return paccErrorInvalidValue;
++    const struct pacc *pacc = gpacc[pacc_fd];
++    if (!pacc) return paccErrorInvalidValue;
++    struct pacc_rbuf *rbuf = pacc->rbuf[0];
++    struct pacc_cmd *cmd = &rbuf->cmds[handle % rbuf->capacity];
++    while (READ_ONCE(cmd->sequence) == handle + 1) {
++        cpu_relax(); cpu_relax(); cpu_relax(); cpu_relax();
++        cpu_relax(); cpu_relax(); cpu_relax(); cpu_relax();
++    }
++    rmb();
++    return paccSuccess;
++}
++
+ pacc_error_t pacc_mul_mat_fp32(int m, int n, int k, const uint32_t *A, int lda, const uint32_t *B, int ldb, float *C, int ldc, int pacc_fd, create_bo *bo_a, create_bo *bo_b, create_bo *bo_c, off_t slice_b_offset, pacc_msg_t *msg_ptr, create_bo *bo_msg) {
+     CHECK_PARAMS(m > 0 && n > 0 && k > 0, paccErrorInvalidValue);
+     CHECK_PARAMS(A != NULL && B != NULL && C != NULL, paccErrorInvalidValue);
+diff --git a/src/pacc_run.c b/src/pacc_run.c
+index 121dae4..5121bdd 100644
+--- a/src/pacc_run.c
++++ b/src/pacc_run.c
+@@ -206,23 +206,296 @@ void __pacc_kernel__ run_mul_mat_4tm4tn_pack_bf16(const pacc_u *u, const pacc_ms
+     }
+ }
+ 
++typedef void (*pacc_staged_gemm_fn)(
++    size_t m1, size_t n1, size_t k,
++    const void *a_pack, size_t rsa1,
++    const void *b_pack, size_t csb1,
++    float *c_pack, size_t rsc0, size_t rsc1, size_t csc1,
++    bool accum, size_t rtm, size_t rtn, size_t pattern, size_t ith);
++
++struct pacc_staged_mm {
++    size_t a_elem_size;
++    size_t b_elem_size;
++    size_t b_qblock_bytes;
++    size_t k_block;
++    size_t pattern;
++    pacc_staged_gemm_fn gemm;
++};
++
++#define PACC_Q8_0_BLOCK_BYTES (34 * TILE_ELEM)
++#define PACC_Q4_0_BLOCK_BYTES (18 * TILE_ELEM)
++
++_Static_assert(1024 * TILE_ELEM * sizeof(float) <= SRAM_BANK_SIZE,
++               "fp32 stage exceeds sram bank");
++_Static_assert(2048 * TILE_ELEM * sizeof(_Float16) <= SRAM_BANK_SIZE,
++               "f16 stage exceeds sram bank");
++_Static_assert((2048 / 32) * PACC_Q8_0_BLOCK_BYTES <= SRAM_BANK_SIZE,
++               "q8 stage exceeds sram bank");
++_Static_assert((2048 / 32) * PACC_Q4_0_BLOCK_BYTES <= SRAM_BANK_SIZE,
++               "q4 stage exceeds sram bank");
++
++static void pacc_gemm_fp32_staged(
++    size_t m1, size_t n1, size_t k,
++    const void *a_pack, size_t rsa1,
++    const void *b_pack, size_t csb1,
++    float *c_pack, size_t rsc0, size_t rsc1, size_t csc1,
++    bool accum, size_t rtm, size_t rtn, size_t pattern, size_t ith)
++{
++    (void)pattern;
++    pacc_gemm_a1b01_f32pc_f32cp_f32_4th_tail_xsfmm32a32f(
++        m1, n1, k, (const float *)a_pack, rsa1, (const float *)b_pack,
++        csb1, c_pack, rsc0, rsc1, csc1, accum, rtm, rtn, ith);
++}
++
++static void pacc_gemm_q80_staged(
++    size_t m1, size_t n1, size_t k,
++    const void *a_pack, size_t rsa1,
++    const void *b_pack, size_t csb1,
++    float *c_pack, size_t rsc0, size_t rsc1, size_t csc1,
++    bool accum, size_t rtm, size_t rtn, size_t pattern, size_t ith)
++{
++    pacc_gemm_a1b01_f16pc_q8_0pcp_f32_4th_tail_xsfmm32a16f(
++        m1, n1, k, (const _Float16 *)a_pack, rsa1, (const _Float16 *)b_pack,
++        csb1, c_pack, rsc0, rsc1, csc1, accum, rtm, rtn, pattern, ith);
++}
++
++#if PACC_SRAM_Q40
++static void pacc_gemm_q40_staged(
++    size_t m1, size_t n1, size_t k,
++    const void *a_pack, size_t rsa1,
++    const void *b_pack, size_t csb1,
++    float *c_pack, size_t rsc0, size_t rsc1, size_t csc1,
++    bool accum, size_t rtm, size_t rtn, size_t pattern, size_t ith)
++{
++    pacc_gemm_a1b01_f16pc_q4_0pcp_f32_4th_tail_xsfmm32a16f(
++        m1, n1, k, (const _Float16 *)a_pack, rsa1, (const _Float16 *)b_pack,
++        csb1, c_pack, rsc0, rsc1, csc1, accum, rtm, rtn, pattern, ith);
++}
++#endif
++
++static const struct pacc_staged_mm pacc_staged_mm_fp32 = {
++    .a_elem_size = sizeof(float),
++    .b_elem_size = sizeof(float),
++    .b_qblock_bytes = 0,
++    .k_block = 1024,
++    .pattern = 0,
++    .gemm = pacc_gemm_fp32_staged,
++};
++
++static const struct pacc_staged_mm pacc_staged_mm_q80 = {
++    .a_elem_size = sizeof(_Float16),
++    .b_elem_size = 0,
++    .b_qblock_bytes = PACC_Q8_0_BLOCK_BYTES,
++    .k_block = 2048,
++    .pattern = 0,
++    .gemm = pacc_gemm_q80_staged,
++};
++
++#if PACC_SRAM_Q40
++static const struct pacc_staged_mm pacc_staged_mm_q40 = {
++    .a_elem_size = sizeof(_Float16),
++    .b_elem_size = 0,
++    .b_qblock_bytes = PACC_Q4_0_BLOCK_BYTES,
++    .k_block = 2048,
++    .pattern = 0,
++    .gemm = pacc_gemm_q40_staged,
++};
++#endif
++
++static void run_mul_mat_staged_sram(const pacc_u *u, const pacc_msg_t *msg, const struct pacc_staged_mm *cfg)
++{
++    void * const sram = u->sram;
++    const int nth = 4;
++    const int ith = u->uid;
++    const uint8_t *A = (const uint8_t *)msg->A;
++    const uint8_t *B = (const uint8_t *)msg->B;
++    float *C = (float *)msg->C;
++
++    const int ops_m = msg->m;
++    const int ops_n = msg->n;
++    const int k = msg->k;
++    const size_t lda = (size_t)msg->K;
++    const size_t ldb = (size_t)msg->K;
++    const size_t ldc = (size_t)msg->N;
++
++    if (cfg->b_qblock_bytes && (k % 32) != 0)
++        return;
++
++    const size_t m1 = (size_t)(ops_m + TILE_ELEM - 1) / TILE_ELEM;
++    const size_t n1 = (size_t)(ops_n + TILE_ELEM - 1) / TILE_ELEM;
++    const size_t rtm = (size_t)ops_m % TILE_ELEM;
++    const size_t rtn = (size_t)ops_n % TILE_ELEM;
++
++    const size_t a_tile_stride_bytes = TILE_ELEM * lda * cfg->a_elem_size;
++    const size_t a_kernel_stride = TILE_ELEM * lda;
++    const size_t a_staged_stride = SRAM_BANK_SIZE / cfg->a_elem_size;
++
++    const size_t b_tile_stride_bytes = cfg->b_qblock_bytes
++        ? ((ldb + 31) / 32) * cfg->b_qblock_bytes
++        : TILE_ELEM * ldb * cfg->b_elem_size;
++    const size_t b_kernel_stride = cfg->b_qblock_bytes
++        ? b_tile_stride_bytes
++        : TILE_ELEM * ldb;
++    const size_t b_staged_stride = cfg->b_qblock_bytes
++        ? SRAM_BANK_SIZE
++        : SRAM_BANK_SIZE / cfg->b_elem_size;
++
++    const size_t rsc1 = TILE_ELEM * ldc;
++    const size_t csc1 = cfg->pattern ? TILE_ELEM * TILE_ELEM : TILE_ELEM;
++    const size_t rsc0 = cfg->pattern ? TILE_ELEM : ldc;
++
++    if (ops_m <= ops_n && m1 == 1 && a_tile_stride_bytes <= SRAM_SIZE) {
++        const size_t per = (a_tile_stride_bytes + (size_t)nth - 1) / (size_t)nth;
++        const size_t start = (size_t)ith * per;
++        if (start < a_tile_stride_bytes) {
++            const size_t cnt = MIN(per, a_tile_stride_bytes - start);
++            rvv_memcpy((uint8_t *)sram + start, A + start, cnt);
++        }
++        ggml_style_barrier(&g_tp[msg->pacc_id]);
++        cfg->gemm(1, n1, (size_t)k,
++                  sram, a_kernel_stride,
++                  B, b_kernel_stride,
++                  C, rsc0, rsc1, csc1,
++                  false, rtm, rtn, cfg->pattern, (size_t)ith);
++        return;
++    }
++
++    for (int ik = 0; ik < k; ik += (int)cfg->k_block) {
++        const int uk = MIN(k - ik, (int)cfg->k_block);
++        const bool accum = (ik != 0);
++        const uint8_t *a_chunk = A + (size_t)ik * TILE_ELEM * cfg->a_elem_size;
++        const uint8_t *b_chunk = B + (cfg->b_qblock_bytes
++            ? (size_t)(ik / 32) * cfg->b_qblock_bytes
++            : (size_t)ik * TILE_ELEM * cfg->b_elem_size);
++
++        if (ops_m <= ops_n) {
++            for (size_t im = 0; im < m1; im += 4) {
++                const size_t tiles = MIN(m1 - im, (size_t)4);
++                for (size_t ibm = (size_t)ith; ibm < tiles; ibm += (size_t)nth) {
++                    const uint8_t *src = a_chunk + (im + ibm) * a_tile_stride_bytes;
++                    rvv_memcpy((uint8_t *)sram + ibm * SRAM_BANK_SIZE,
++                               src, (size_t)uk * TILE_ELEM * cfg->a_elem_size);
++                }
++                ggml_style_barrier(&g_tp[msg->pacc_id]);
++                const size_t cur_rtm = ((im + 4) < m1) ? 0 : rtm;
++                cfg->gemm(tiles, n1, (size_t)uk,
++                          sram, a_staged_stride,
++                          b_chunk, b_kernel_stride,
++                          C + im * rsc1, rsc0, rsc1, csc1,
++                          accum, cur_rtm, rtn, cfg->pattern, (size_t)ith);
++                ggml_style_barrier(&g_tp[msg->pacc_id]);
++            }
++        } else {
++            for (size_t in = 0; in < n1; in += 4) {
++                const size_t tiles = MIN(n1 - in, (size_t)4);
++                for (size_t ibn = (size_t)ith; ibn < tiles; ibn += (size_t)nth) {
++                    const uint8_t *src = b_chunk + (in + ibn) * b_tile_stride_bytes;
++                    const size_t bytes = cfg->b_qblock_bytes
++                        ? (size_t)(uk / 32) * cfg->b_qblock_bytes
++                        : (size_t)uk * TILE_ELEM * cfg->b_elem_size;
++                    rvv_memcpy((uint8_t *)sram + ibn * SRAM_BANK_SIZE,
++                               src, bytes);
++                }
++                ggml_style_barrier(&g_tp[msg->pacc_id]);
++                const size_t cur_rtn = ((in + 4) < n1) ? 0 : rtn;
++                cfg->gemm(m1, tiles, (size_t)uk,
++                          a_chunk, a_kernel_stride,
++                          sram, b_staged_stride,
++                          C + in * csc1, rsc0, rsc1, csc1,
++                          accum, rtm, cur_rtn, cfg->pattern, (size_t)ith);
++                ggml_style_barrier(&g_tp[msg->pacc_id]);
++            }
++        }
++    }
++
++    return;
++}
++
++
+ void __pacc_kernel__ run_mul_mat_4tm4tn_fp32(const pacc_u *u, const pacc_msg_t *msg)
+ {
++    const int nth = 4;
+     const int ith = u->uid;
+-    const uint16_t *A = (const uint16_t *)msg->A;
+-    const uint16_t *B = (const uint16_t *)msg->B;
+-    float *C = msg->C;
++    const size_t pattern = 0;
++    if (msg->m > 64 && msg->m <= msg->n) {
++        run_mul_mat_staged_sram(u, msg, &pacc_staged_mm_fp32);
++        return;
++    }
++
++    const float *A = (const float *)msg->A;
++    const float *B = (const float *)msg->B;
++    float *C = (float *)msg->C;
+ 
+     const int lda = msg->K;
+     const int ldb = msg->K;
+     const int ldc = msg->N;
+ 
+-    __pacc_compute_forward_tile_32a32f_ith_gemm_ops(msg->m, msg->n, msg->k,
+-                                     (const void *)A, lda,
+-                                     (const void *)B, ldb,
+-                                     C, ldc, ith);
++    {
++        int ops_m = msg->m;
++        int ops_n = msg->n;
++        int k = msg->k;
++        const void *ops_A = (const void*)A;
++        const void *ops_B = (const void*)B;
++        float *ops_C = C;
++        if(ops_m<=ops_n){
++            const int m1 = (ops_m + TILE_ELEM - 1)/TILE_ELEM;
++            const int n1 = (ops_n + TILE_ELEM - 1)/TILE_ELEM;
++            size_t rtn = ops_n % TILE_ELEM;
++            size_t rsa1 = TILE_ELEM * lda; // should be euqal to ete which should be 64 as well.
++            size_t csb1 = TILE_ELEM * ldb;
++            float *c_pack = (float *)ops_C;
++            size_t rsc1 = pattern ? TILE_ELEM * ldc : TILE_ELEM * ldc;
++            size_t csc1 = pattern ? TILE_ELEM * TILE_ELEM : TILE_ELEM;
++            size_t rsc0 = pattern ? TILE_ELEM: ldc;
++            size_t um_size = 4;
++            for(int ik = 0;ik < k;ik+=1024){
++                const float *a_pack = (const float *)ops_A + ik * TILE_ELEM;
++                const float *b_pack = (const float *)ops_B + ik * TILE_ELEM;
++                const int uk = MIN(k-ik, 1024);
++                bool accum = (ik!=0);
++                for(int im = 0; im < m1;im+=um_size){
++                    for(int ibm = ith;ibm < MIN(m1-im,um_size);ibm += nth){
++                        rvv_memcpy((void*)u->sram + ibm *SRAM_BANK_SIZE, (void *)((const float*)a_pack+(im + ibm)*rsa1), uk*TILE_ELEM*sizeof(float));
++                    }
++                    ggml_style_barrier(&g_tp[msg->pacc_id]);
++                    size_t rtm = ((im + um_size) < m1) ? 0 : (ops_m % TILE_ELEM);
++                    //pacc_gemm_a1b01_bf16pc_bf16cp_f32_4th_tail_xsfmm32a16f(MIN(m1-im,um_size), n1, uk, a_pack + im *rsa1, rsa1, b_pack, csb1, c_pack + im * rsc1, rsc0, rsc1, csc1, accum, rtm, rtn, 0, ith);
++                    pacc_gemm_a1b01_f32pc_f32cp_f32_4th_tail_xsfmm32a32f(MIN(m1-im,um_size), n1, uk, (const float*)u->sram , SRAM_BANK_SIZE/sizeof(float), b_pack, csb1, c_pack + im * rsc1, rsc0, rsc1, csc1, accum, rtm, rtn, ith);
++                    ggml_style_barrier(&g_tp[msg->pacc_id]);
++                }
++            }
++         } else {
++            const int m1 = (ops_m + TILE_ELEM - 1)/TILE_ELEM;
++            const int n1 = (ops_n + TILE_ELEM - 1)/TILE_ELEM;
++            size_t rtm = ops_m % TILE_ELEM;
++            size_t rsa1 = TILE_ELEM * lda; // should be euqal to ete which should be 64 as well.
++            size_t csb1 = TILE_ELEM * ldb;
++            float *c_pack = (float *)ops_C;
++            size_t rsc1 = pattern ? TILE_ELEM * ldc : TILE_ELEM * ldc;
++            size_t csc1 = pattern ? TILE_ELEM * TILE_ELEM : TILE_ELEM;
++            size_t rsc0 = pattern ? TILE_ELEM: ldc;
++            size_t un_size = 4; 
++            for(int ik = 0;ik < k;ik+=1024){
++                const float *a_pack = (const float *)ops_A + ik * TILE_ELEM;
++                const float *b_pack = (const float *)ops_B + ik * TILE_ELEM;
++                const int uk = MIN(k-ik, 1024);
++                bool accum = (ik!=0);
++                for(int in = 0; in < n1;in+=un_size){
++                    for(int ibn = ith;ibn < MIN(n1-in,un_size);ibn += nth){
++                        rvv_memcpy((void*)u->sram + ibn *SRAM_BANK_SIZE, (void *)((const float*)b_pack+(in + ibn)*csb1), uk*TILE_ELEM*sizeof(float));
++                    }
++                    ggml_style_barrier(&g_tp[msg->pacc_id]);
++                    size_t rtn = ((in + un_size) < n1) ? 0 : (ops_n % TILE_ELEM);
++                    pacc_gemm_a1b01_f32pc_f32cp_f32_4th_tail_xsfmm32a32f(m1, MIN(n1-in,un_size), uk,  a_pack, rsa1, (const float*)u->sram, SRAM_BANK_SIZE/sizeof(float), c_pack + in * csc1, rsc0, rsc1, csc1, accum, rtm, rtn, ith);
++                    ggml_style_barrier(&g_tp[msg->pacc_id]);
++                }
++            }
++        }
++    }
++    return;
+ }
+ 
++
+ void __pacc_kernel__ run_swiglu_fp32_to_bf16(const pacc_u *u, const pacc_msg_t *msg)
+ {
+     const int ith = u->uid;
+@@ -235,12 +508,23 @@ void __pacc_kernel__ run_swiglu_fp32_to_bf16(const pacc_u *u, const pacc_msg_t *
+     __pacc_compute_forward_swiglu_f32_to_bf16_ops(nr1, C, x, g, ith);
+ }
+ 
++
+ void __pacc_kernel__ run_mul_mat_4tm4tn_f32f16q80(const pacc_u *u, const pacc_msg_t *msg)
+ {
+     const int ith = u->uid;
++
++    if ((msg->k % 32) == 0 && msg->m > 64 && msg->n >= 512) {
++        run_mul_mat_staged_sram(u, msg, &pacc_staged_mm_q80);
++        return;
++    }
++
++    // This is the size of the first dimension of the result, so we can iterate that way. (see the ASSERT above, these are the same numbers)
++
++    // This is the size of the rest of the dimensions of the result
++
+     const uint16_t *A = (const uint16_t *)msg->A;
+     const uint16_t *B = (const uint16_t *)msg->B;
+-    float *C = msg->C;
++    float *C = (float *)msg->C;
+ 
+     const int lda = msg->K;
+     const int ldb = msg->K;
+@@ -250,8 +534,12 @@ void __pacc_kernel__ run_mul_mat_4tm4tn_f32f16q80(const pacc_u *u, const pacc_ms
+                                      (const void *)A, lda,
+                                      (const void *)B, ldb,
+                                      C, ldc, 0, ith);
++
++    return;
+ }
+ 
++
++
+ void __pacc_kernel__ run_mul_mat_4tm4tn_f32f16q40(const pacc_u *u, const pacc_msg_t *msg)
+ {
+     const int ith = u->uid;
+@@ -269,6 +557,7 @@ void __pacc_kernel__ run_mul_mat_4tm4tn_f32f16q40(const pacc_u *u, const pacc_ms
+                                      C, ldc, 0, ith);
+ }
+ 
++
+ #define DK 256
+ #define DV 256
+ #define CACHE_LINE_SIZE_F32 16
+@@ -276,13 +565,12 @@ void __pacc_kernel__ run_mul_mat_4tm4tn_f32f16q40(const pacc_u *u, const pacc_ms
+ #define MAX_Q_TILE_SZ 1024
+ #define MAX_KV_TILE_SZ 1024
+ #define QTILE_SRAM_SIZE  256
+-#define KVTILE_SRAM_SIZE  1024
+ 
+ inline static void pacc_vec_scale_f32(const int n, float *z, float scale) {
+   for (int i = 0, avl; i < n; i += avl) {
+     avl = __riscv_vsetvl_e32m8(n - i);
+     vfloat32m8_t v = __riscv_vle32_v_f32m8(z+i, avl);
+-    vfloat32m8_t r = __riscv_vfmul_vf_f32m8(v, scale, avl);    
++    vfloat32m8_t r = __riscv_vfmul_vf_f32m8(v, scale, avl);
+     __riscv_vse32_v_f32m8(z+i, r, avl);
+   }
+ }
+@@ -290,12 +578,11 @@ inline static void pacc_vec_scale_f32(const int n, float *z, float scale) {
+ void __pacc_kernel__ run_fa_gemm_v3(const pacc_u *u, const pacc_arg_fa_t *fa_arg)
+ {
+     const int ith = u->uid;
+-    // int m = 0;
++    const int64_t tile_q_size = fa_arg->gemm.tile_q_size > 0 ? fa_arg->gemm.tile_q_size : fa_arg->gemm.tile_size;
++    const int64_t tile_kv_size = fa_arg->gemm.tile_kv_size > 0 ? fa_arg->gemm.tile_kv_size : fa_arg->gemm.tile_size;
+     int n = 0;
+-    // int k = 0;
+-    // int csa = 0;
+-    // int rsc = 0;
+-    // int rsb = 0;
++    const int dk = (int) fa_arg->gemm.dk;
++    const int dv = (int) fa_arg->gemm.dv;
+     // Per-thread scratch layout:
+     // Q_q:    MAX_Q_TILE_SZ * DK (converted Q tile — F32 for GEMM, KV type for scalar)
+     // KQ:     MAX_Q_TILE_SZ * KV_TILE_SZ (attention scores in float)
+@@ -306,9 +593,10 @@ void __pacc_kernel__ run_fa_gemm_v3(const pacc_u *u, const pacc_arg_fa_t *fa_arg
+     // M:      Place holder for PACC M
+     // S:      Place holder for PACC S
+     // KQ_f16: Place holder for PACC KQ_f16 buffer
+-    // wdata stride for F32 path
+-    const size_t wdata_stride = MAX_Q_TILE_SZ * DK + 2 * MAX_Q_TILE_SZ * MAX_KV_TILE_SZ + MAX_Q_TILE_SZ * DV +
+-                                MAX_KV_TILE_SZ * DV + MAX_KV_TILE_SZ * DK + 2 * MAX_KV_TILE_SZ +
++    // wdata stride for F32 path. The pointer offsets below must use the same
++    // dk/dv, otherwise per-thread regions and buffers overlap.
++    const size_t wdata_stride = MAX_Q_TILE_SZ * dk + 2 * MAX_Q_TILE_SZ * MAX_KV_TILE_SZ + MAX_Q_TILE_SZ * dv +
++                                MAX_KV_TILE_SZ * dv + MAX_KV_TILE_SZ * dk + 2 * MAX_Q_TILE_SZ +
+                                 MAX_Q_TILE_SZ * MAX_KV_TILE_SZ + CACHE_LINE_SIZE_F32;
+ 
+     float * pacc_base = (float *)fa_arg->wdata + fa_arg->ith * wdata_stride;
+@@ -320,50 +608,50 @@ void __pacc_kernel__ run_fa_gemm_v3(const pacc_u *u, const pacc_arg_fa_t *fa_arg
+     fp16  * pacc_vdata = (fp16 *)((char *)fa_arg->vdata + fa_arg->gemm.ic * nbv1 + iv2 * nbv2 +iv3 * nbv3);
+ 
+     void  *pacc_Q_q = pacc_base;
+-    float *pacc_KQ = (float *)((char *)pacc_base + MAX_Q_TILE_SZ * DK * sizeof(float));
++    float *pacc_KQ = (float *)((char *)pacc_base + MAX_Q_TILE_SZ * dk * sizeof(float));
+     float *pacc_mask32 = pacc_KQ + MAX_Q_TILE_SZ * MAX_KV_TILE_SZ;
+     float *pacc_VKQ32 = pacc_mask32 + MAX_Q_TILE_SZ * MAX_KV_TILE_SZ;
+-    float *pacc_V32 = pacc_VKQ32 + MAX_Q_TILE_SZ * DV;
+-    float *pacc_K_f32 = pacc_V32 + MAX_Q_TILE_SZ * DV;
+-    float * pacc_M      = pacc_K_f32 + MAX_KV_TILE_SZ * DK;
+-    float * pacc_S      = pacc_M + MAX_KV_TILE_SZ;
+-    float * pacc_MS      = pacc_S + MAX_KV_TILE_SZ;
+-    float * pacc_VMAX      = pacc_MS + MAX_KV_TILE_SZ*MAX_KV_TILE_SZ/(2*TILE_ELEM);
++    float *pacc_V32 = pacc_VKQ32 + MAX_Q_TILE_SZ * dv;
++    float *pacc_K_f32 = pacc_V32 + MAX_KV_TILE_SZ * dv;
++    float * pacc_M      = pacc_K_f32 + MAX_KV_TILE_SZ * dk;
++    float * pacc_S      = pacc_M + MAX_Q_TILE_SZ;
++    float * pacc_MS      = pacc_S + MAX_Q_TILE_SZ;
++    float * pacc_VMAX      = pacc_MS + MAX_Q_TILE_SZ*MAX_Q_TILE_SZ/(2*TILE_ELEM);
++    //float * pacc_sram_KQ =  (float * )u->sram;
+     uint16_t *Q_f16 = (uint16_t *)pacc_Q_q + fa_arg->gemm.qtile_offset;
+     uint16_t *K_f16 = (uint16_t *)pacc_K_f32;
+     // uint16_t * pacc_V_f16_buf = (uint16_t *)pacc_V32;
+ 
+     // Split M for 4 threads.
+-    // m = fa_arg->gemm.tile_size >> 2;
+-    // k = DK;
+ 
+     // uint16_t Q_f16_trans_local_ith[MAX_Q_TILE_SZ/4 * DK];
+ 
+     // Matrix K is already transposed in CPU, its layout is k*n now.
+-    n = fa_arg->gemm.tile_size;
++    n = tile_kv_size;
++    // Legacy vmax block count (one block per pair of 64-wide KV tiles). The
++    // max below is now derived from KQ, so this only keeps the GEMM vmax
++    // write offsets unchanged.
+     const size_t vmax_len = n / (2*TILE_ELEM);
+-    // csa = m;
+-    // rsb = n;
+-    // rsc = n;
+-    for(int isq = 0; isq < fa_arg->gemm.tile_size; isq+= QTILE_SRAM_SIZE){
+-        int q_sram_tile_size = MIN(fa_arg->gemm.tile_size-isq, QTILE_SRAM_SIZE);
+-        //float * pacc_sram_KQ =  (float * )pacc_KQ+isq * fa_arg->gemm.tile_size;
++    for(int isq = 0; isq < tile_q_size; isq+= QTILE_SRAM_SIZE){
++        int q_sram_tile_size = MIN(tile_q_size-isq, QTILE_SRAM_SIZE);
++        //float * pacc_sram_KQ =  (float * )pacc_KQ+isq * tile_q_size;
+         //float * pacc_sram_KQ =  (float * )pacc_KQ;
+         float * pacc_sram_KQ =  (float * )u->sram;
+         // 1、qk gemm
+-        // q size is fa_arg->gemm.tile_size/64 * DK * 64;
+-        // k size is fa_arg->gemm.tile_size/64 * DK * 64;
+-        // qk = q @ k = fa_arg->gemm.tile_size * fa_arg->gemm.tile_size
++        // q size is tile_q_size/64 * DK * 64;
++        // k size is tile_kv_size/64 * DK * 64;
++        // qk = q @ k = tile_q_size * tile_kv_size
+         // qk store pacc_KQ
+         {
+             int m = q_sram_tile_size;
+-            int n = fa_arg->gemm.tile_size;
+-            int k = DK;
++            int n = tile_kv_size;
++            // QK reduction dimension is the real Q/K head dim.
++            int k = dk;
+             int lda = k;
+             int ldb = k;
+             int ldc = n;        
+-	    size_t pattern = 1;
+-	    size_t mask_pattern = 0;
++            size_t pattern = 1;
++            size_t mask_pattern = 0;
+             const float   qk_scale    = fa_arg->gemm.scale;
+             const int m1 = (m + TILE_ELEM - 1)/TILE_ELEM;
+             const int n1 = (n + TILE_ELEM - 1)/TILE_ELEM;
+@@ -377,13 +665,13 @@ void __pacc_kernel__ run_fa_gemm_v3(const pacc_u *u, const pacc_arg_fa_t *fa_arg
+             size_t rsc1 = pattern ? TILE_ELEM * ldc : TILE_ELEM * ldc;
+             size_t csc1 = pattern ? TILE_ELEM * TILE_ELEM : TILE_ELEM;
+             size_t rsc0 = pattern ? TILE_ELEM: ldc;
+-	    size_t accum = fa_arg->gemm.tile_cross;
++	        size_t accum = fa_arg->gemm.tile_cross;
+             float *qk_mask = (float *)pacc_mask32 + isq * n;
+             size_t rsm1 = mask_pattern ? TILE_ELEM * ldc : TILE_ELEM * ldc;
+             size_t csm1 = mask_pattern ? TILE_ELEM * TILE_ELEM : TILE_ELEM;
+             size_t rsm0 = mask_pattern ? TILE_ELEM: ldc;
+-	    float *vmax = pacc_VMAX;
+-	    size_t rsvmax = TILE_ELEM * vmax_len;
++            float *vmax = pacc_VMAX;
++            size_t rsvmax = TILE_ELEM * vmax_len;
+ 
+             pacc_gemm_a1b01_f16pc_f16cp_f32_4th_tail_with_add_mask_xsfmm32a16f(m1, n1, k, a_pack, rsa1, b_pack, csb1, c_pack, rsc0, rsc1, csc1, accum, rtm, rtn, pattern, qk_mask, rsm0, csm1, rsm1, mask_pattern, qk_scale, vmax, rsvmax, ith);
+             //pacc_gemm_a1b01_f16pc_f16cp_f32_4th_tail_xsfmm32a16f(m1, n1, k, a_pack, rsa1, b_pack, csb1, c_pack, rsc0, rsc1, csc1, accum, rtm, rtn, pattern, ith);
+@@ -393,10 +681,10 @@ void __pacc_kernel__ run_fa_gemm_v3(const pacc_u *u, const pacc_arg_fa_t *fa_arg
+         // 2、repack mul & softmax
+         //repack mul & softmax
+         {
+-	    int64_t nth = 4;
++	        int64_t nth = 4;
+             const int64_t q_offset = fa_arg->gemm.tile_ir - fa_arg->gemm.ir + isq;
+             int64_t q_tile_size = q_sram_tile_size;
+-            int64_t k_tile_size = fa_arg->gemm.tile_size;
++            int64_t k_tile_size = tile_kv_size;
+             int64_t q_first_k_tile = (fa_arg->gemm.ic == 0);
+             float * pacc_repack_qk = pacc_sram_KQ;
+             float * Pacc_Max_Old = pacc_M + q_offset;
+@@ -404,19 +692,23 @@ void __pacc_kernel__ run_fa_gemm_v3(const pacc_u *u, const pacc_arg_fa_t *fa_arg
+             float * Pacc_Max_Sub = pacc_MS + q_offset;
+             //    pacc_vec_scale_f32((m * n), pacc_KQ_ith, fa_arg->gemm.scale);
+             if(k_tile_size <= 0) {
+-                // printf("k_tile_size %d error \n", k_tile_size);
++                //printf("k_tile_size %d error \n", k_tile_size);
+                 return;
+             }
+ 	
+             for(int ibq = ith*TILE_ELEM;ibq < q_tile_size;ibq += nth*TILE_ELEM){
+                 size_t avl = __riscv_vsetvl_e32m2(MIN(TILE_ELEM, q_tile_size-ibq));//64*32 = 2 reg
+                 float * cur_block_pacc_repack_qk = pacc_repack_qk + ibq * k_tile_size;
+-                float * cur_block_pacc_vmax_qk = pacc_VMAX + ibq * vmax_len;
+                 //1.Pacc_Max = MAX(Pacc_Max_Old, MAX(QK*SCALE))
++                // Derive the per-q-row max from the already scaled QK tile.
++                // KQ is stored as [kv][q], so each load below is one KV
++                // position's 64 q values; reducing over ik covers all KV
++                // columns. (The GEMM vmax output is not written by the 1x1
++                // tail path, so it cannot be used here.)
+                 int ik = 0;
+-                vfloat32m2_t qk_col_max_v = __riscv_vle32_v_f32m2(cur_block_pacc_vmax_qk + ik * TILE_ELEM, avl);
+-                for(ik = 1;ik < vmax_len;ik++){
+-                    vfloat32m2_t qk_col_v = __riscv_vle32_v_f32m2(cur_block_pacc_vmax_qk + ik * TILE_ELEM, avl);    
++                vfloat32m2_t qk_col_max_v = __riscv_vle32_v_f32m2(cur_block_pacc_repack_qk + 0 * TILE_ELEM, avl);
++                for(ik = 1;ik < k_tile_size;ik++){
++                    vfloat32m2_t qk_col_v = __riscv_vle32_v_f32m2(cur_block_pacc_repack_qk + ik * TILE_ELEM, avl);
+                     qk_col_max_v =	__riscv_vfmax_vv_f32m2(qk_col_v, qk_col_max_v, avl);
+                 }
+                 //2.update 
+@@ -488,7 +780,8 @@ void __pacc_kernel__ run_fa_gemm_v3(const pacc_u *u, const pacc_arg_fa_t *fa_arg
+                     for(int iq = 0;iq < MIN(TILE_ELEM, q_tile_size-ibq);iq++){
+                         float scale = Pacc_Max_Sub[ibq+iq];
+                         if(scale != 1.0f){
+-                            pacc_vec_scale_f32(DV, pacc_VKQ32 + (q_offset + ibq + iq) * DV, scale);
++                            // VKQ32 rows are dv wide: rescale exactly one row.
++                            pacc_vec_scale_f32(dv, pacc_VKQ32 + (q_offset + ibq + iq) * dv, scale);
+                         }
+                     }
+                 }
+@@ -498,16 +791,21 @@ void __pacc_kernel__ run_fa_gemm_v3(const pacc_u *u, const pacc_arg_fa_t *fa_arg
+     
+         // 3、scole * V
+         {
+-
+             const int64_t q_offset = fa_arg->gemm.tile_ir - fa_arg->gemm.ir + isq;
+             int64_t q_first_k_tile = (fa_arg->gemm.ic == 0);
+             int m = q_sram_tile_size;
+-            int n = DV;
+-            int k = fa_arg->gemm.tile_size;
+-            int lda = k;
+-            // int ldb = k;
++            // P*V output width and the VKQ32 row stride are both dv.
++            int n = dv;
++            // Reduce only over valid KV columns; the P padding columns are zero.
++            // Keep the A row stride at tile_kv_size. Older hosts may leave
++            // tile_kv_tile unset, so fall back to the full tile.
++            int lda = (int) tile_kv_size;
++            int k   = (int) fa_arg->gemm.tile_kv_tile;
++            if (k <= 0 || k > lda) {
++                k = lda;
++            }
+             int ldc = n;        
+-	    size_t pattern = 0;
++	        size_t pattern = 0;
+             const int m1 = (m + TILE_ELEM - 1)/TILE_ELEM;
+             const int n1 = (n + TILE_ELEM - 1)/TILE_ELEM;
+             size_t rtm = m % TILE_ELEM;
+@@ -518,14 +816,15 @@ void __pacc_kernel__ run_fa_gemm_v3(const pacc_u *u, const pacc_arg_fa_t *fa_arg
+             const _Float16 *b_pack = (const _Float16*)pacc_vdata;
+             size_t rsb0 = nbv1/sizeof(fp16); // should be euqal to ete which should be 64 as well.
+             size_t csb1 = TILE_ELEM;
+-            float *c_pack = (float *)pacc_VKQ32 + q_offset * DV;
++            float *c_pack = (float *)pacc_VKQ32 + q_offset * dv;
+             size_t rsc1 = pattern ? TILE_ELEM * ldc : TILE_ELEM * ldc;
+             size_t csc1 = pattern ? TILE_ELEM * TILE_ELEM : TILE_ELEM;
+             size_t rsc0 = pattern ? TILE_ELEM: ldc;
+-	    size_t accum = !q_first_k_tile;
+-	    pacc_gemm_a1b01_f16pc_f16cp_f32_4th_tail_xsfmm32a16f_fa(m1, n1, k, a_pack, csa0, rsa1, b_pack,rsb0, csb1, c_pack, rsc0, rsc1, csc1, accum, rtm, rtn, pattern, ith);
+-            ggml_style_barrier(&g_tp[fa_arg->pacc_id]); 
++            size_t accum = !q_first_k_tile;
++            pacc_gemm_a1b01_f16pc_f16cp_f32_4th_tail_xsfmm32a16f_fa(m1, n1, k, a_pack, csa0, rsa1, b_pack,rsb0, csb1, c_pack, rsc0, rsc1, csc1, accum, rtm, rtn, pattern, ith);
++            ggml_style_barrier(&g_tp[fa_arg->pacc_id]);
+ 	}
+ 
+   }
++    return;
+ }
