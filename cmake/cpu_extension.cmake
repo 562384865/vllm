@@ -625,7 +625,9 @@ if (VLLM_PACC)
 endif()
 
 if (VLLM_PACC AND RVV_BF16_FOUND AND VLLM_RVV_VLEN)
-    list(APPEND VLLM_EXT_SRC "csrc/cpu/riscv/qwen35_decode_step.cpp")
+    list(APPEND VLLM_EXT_SRC
+        "csrc/cpu/riscv/qwen35_decode_step.cpp"
+        "csrc/cpu/riscv/moe_lossless_primary.cpp")
 endif()
 
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64" AND RVV_BF16_FOUND AND VLLM_RVV_VLEN)
@@ -640,6 +642,7 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64" AND RVV_BF16_FOUND AND VLLM_RVV_VLE
         "csrc/cpu/riscv/causal_conv1d.cpp"
         "csrc/cpu/riscv/packed_bf16.cpp"
         "csrc/cpu/riscv/qwen35_decode_step.cpp"
+        "csrc/cpu/riscv/moe_lossless_primary.cpp"
         "csrc/cpu/pacc/pacc_linear.cpp"
         "csrc/cpu/pacc/pacc_moe.cpp"
         "csrc/cpu/pacc/pacc_fa.cpp"

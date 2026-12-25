@@ -85,8 +85,33 @@ start_service() {
     fi
     command -v tmux >/dev/null || { echo "tmux is required to auto-start the service" >&2; return 1; }
     tmux kill-session -t "$SESSION" 2>/dev/null || true
-    tmux new-session -d -s "$SESSION" \
-        "cd '$DIR' && PORT='$PORT' PYTHON='$PYTHON' MODEL='$MODEL' VLLM_CPU_KVCACHE_SPACE='${VLLM_CPU_KVCACHE_SPACE:-16}' VLLM_CPU_OMP_THREADS_BIND='${VLLM_CPU_OMP_THREADS_BIND:-0-31}' OMP_NUM_THREADS='${OMP_NUM_THREADS:-32}' bash ./serve.sh > server.log 2>&1"
+    local cmd="cd $(printf %q "$DIR") && "
+    local name
+    for name in PYTHON MODEL PORT BASE_URL HOST SERVED_MODEL CPU_CORES \
+        MAX_MODEL_LEN MAX_NUM_BATCHED_TOKENS MAX_NUM_SEQS \
+        VLLM_CPU_KVCACHE_SPACE VLLM_CPU_OMP_THREADS_BIND OMP_NUM_THREADS \
+        VLLM_PACC VLLM_PACC_DEVICE_COUNT VLLM_PACC_DEVICE_BIND VLLM_PACC_FA \
+        VLLM_PACC_MOE VLLM_PACC_MOE_MIN_TOKENS VLLM_PACC_MOE_DEVICE_ROWS \
+        VLLM_PACC_MOE_OVERLAP VLLM_PACC_MOE_DIRECT_W2 \
+        VLLM_PACC_MOE_HOST_HELPER VLLM_PACC_MOE_HELPER_MIN_TOKENS \
+        VLLM_PACC_STATS VLLM_CPU_FFN_SINGLE_TOKEN VLLM_RVV_FFN_TOP8 \
+        VLLM_RVV_FFN_SOFTMAX VLLM_RVV_FFN_SHARED_TEAM \
+        VLLM_RVV_QWEN35_LAYER_DECODE VLLM_RVV_QWEN35_NATIVE_DECODE \
+        VLLM_RVV_GDN_DECODE VLLM_RVV_BATCH_NATIVE_DECODE VLLM_RVV_OUTER_M1 \
+        VLLM_CPU_ATTN_SPLIT_KV VLLM_EXPERIMENT_RVV_MOE_PRIMARY \
+        VLLM_EXPERIMENT_RVV_GDN_LOSSLESS \
+        VLLM_EXPERIMENT_RVV_ATTENTION_LOSSLESS \
+        VLLM_EXPERIMENT_RVV_NORM_WORKSPACE \
+        VLLM_EXPERIMENT_RVV_W2_LOSSLESS VLLM_EXPERIMENT_RVV_W13_LAYERS \
+        VLLM_EXPERIMENT_RVV_LM_HEAD_LOSSLESS \
+        GLIBC_TUNABLES MALLOC_MMAP_THRESHOLD_ MALLOC_TRIM_THRESHOLD_ \
+        OPENBLAS_NUM_THREADS VLLM_VALIDATION_LOCK; do
+        if [[ -v $name ]]; then
+            cmd+="$(printf '%q ' "${name}=${!name}")"
+        fi
+    done
+    cmd+="bash ./serve.sh > server.log 2>&1"
+    tmux new-session -d -s "$SESSION" "$cmd"
     STARTED=1
     log "starting service in tmux session '$SESSION'; waiting for $BASE_URL/health"
     for i in $(seq 1 "$HEALTH_TRIES"); do

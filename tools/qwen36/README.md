@@ -99,7 +99,10 @@ bash tools/qwen36/deploy.sh all
 ```
 
 `build`/`rebuild` build `_C.abi3.so` plus the optional helpers
-`liblmheadgreedy.so` and `libdecodeblocks.so`.
+`liblmheadgreedy.so` and `libdecodeblocks.so`. The build includes the
+lossless MoE registry (`moe_lossless_primary.cpp`), which registers
+`torch.ops._C.riscv_pack_moe_lossless` and the unpack ops used by the
+single-token decode fast path.
 
 ## 3. Performance benchmarks
 
@@ -166,5 +169,31 @@ Run the server in the foreground when needed:
 ```bash
 MODEL=/path/to/model PORT=8000 bash tools/qwen36/validate/serve.sh
 ```
+
+`serve.sh` enables the tuned RVV/PACC/THP/MoE/PACC-FA configuration by
+default, so no extra switches are required:
+
+```text
+VLLM_PACC=1, VLLM_PACC_DEVICE_COUNT=4, VLLM_PACC_DEVICE_BIND=1
+VLLM_PACC_FA=1, VLLM_PACC_MOE=1, VLLM_PACC_MOE_MIN_TOKENS=512
+VLLM_PACC_MOE_DEVICE_ROWS=24, VLLM_PACC_MOE_OVERLAP=1
+VLLM_PACC_MOE_DIRECT_W2=1, VLLM_PACC_MOE_HOST_HELPER=1
+VLLM_CPU_FFN_SINGLE_TOKEN=1, VLLM_RVV_* decode/native flags
+VLLM_EXPERIMENT_RVV_MOE_PRIMARY=1, GDN_LOSSLESS=1,
+ATTENTION_LOSSLESS=1, NORM_WORKSPACE=1,
+W2_LOSSLESS=0, W13_LAYERS=0, LM_HEAD_LOSSLESS=0
+VLLM_CPU_KVCACHE_SPACE=16 GiB
+MAX_MODEL_LEN=132096, MAX_NUM_SEQS=4
+GLIBC_TUNABLES=...:glibc.malloc.hugetlb=1
+MALLOC_MMAP_THRESHOLD_=1073741824, MALLOC_TRIM_THRESHOLD_=-1
+OPENBLAS_NUM_THREADS=1
+```
+
+For long-context dual-concurrency tests (e.g. 32K input + 1K output per lane),
+keep `MAX_MODEL_LEN >= 33792`, `MAX_NUM_BATCHED_TOKENS >= MAX_MODEL_LEN`,
+`MAX_NUM_SEQS >= 2` and enough KV cache (`VLLM_CPU_KVCACHE_SPACE=16` is the
+default). On EVB2A also verify `/dev/pacc0..3` and PACC self-tests before A/B
+comparisons; a failed PACC lane can force PACC-FA/MoE fallback and produce
+misleading mixed prefill/decode numbers.
 
 Results are written under `results/` by default and are not tracked in git.
