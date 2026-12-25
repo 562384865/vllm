@@ -161,11 +161,13 @@ With an RVV-enabled build, eager BF16 linear layers use the `rvv` backend with
 path; other compilation modes keep the native linear. Weights tied with
 embedding stay in their original layout and use a row-major RVV kernel.
 
-A build with `-DVLLM_PACC=ON -DPACC_ROOT=<library_v426>` can additionally bind
-packed weights in PACC CMA memory. Set `VLLM_PACC=1` with a compatible driver
-and `pacc_runnerd`. The standalone CPU runner permits dense device GEMM during
-pure prefill; `VLLM_PACC_M_THRESHOLD` bounds the minimum rows per call (default
-`128`, the measured crossover). On RISC-V, `VLLM_RVV_OUTER_M1=0` disables the
+A build with `-DVLLM_PACC=ON -DPACC_ROOT=<pacc-library-root>` can additionally
+bind packed weights in unified-address-space PACC memory. Set `VLLM_PACC=1`
+with the compatible PACC kernel driver loaded (the unified library submits
+through `/dev/pacc0..3` and does not use the legacy `pacc_runnerd`). The PACC
+path permits dense device GEMM during pure prefill; `VLLM_PACC_M_THRESHOLD`
+bounds the minimum rows per call (default `128`, the measured crossover). On
+RISC-V, `VLLM_RVV_OUTER_M1=0` disables the
 M=1 outer BF16 GEMM and falls back to the generic accumulation order. Decode
 and mixed batches use the same packed weights with RVV. Set `VLLM_PACC_MOE=0`
 for dense-only measurements.
@@ -409,10 +411,12 @@ libraries loaded with `ctypes`:
 - `liblmheadgreedy.so`: bounded greedy LM-head projection and exact BF16
   candidate verification.
 
-Build them with the board compiler after installing the wheel:
+They are built on the board by the deployment script after installing the
+wheel:
 
 ```bash
-CC=gcc bash tools/build_decode_helpers.sh /path/to/site-packages/vllm/v1/worker/cpu
+bash tools/qwen36/deploy.sh build
+# or: bash tools/qwen36/deploy.sh rebuild
 ```
 
 For the measured B2P02 configuration, run the service/offline benchmark with
@@ -424,6 +428,7 @@ For the measured B2P02 configuration, run the service/offline benchmark with
 `VLLM_RVV_GDN_DECODE=1`, and both THP levels set to `always`.
 `VLLM_PACC_STRICT=1` makes missing PACC binding fail loudly instead of falling
 back; keep it off while checking compatibility on a new board. The measured
-B2P02 build links the PACC user library from `lanxin/unified_addr_space/llama-library`
-(`lib/libpacc_library.a`, headers under `include`); pass its root as
-`-DPACC_ROOT`.
+B2P02 build links the unified PACC user library (from `llama-library` branch
+`unified-addr-async` plus its matching `runtime/pacc` source). Build a
+`PACC_ROOT` layout with `tools/qwen36/build_pacc_library.sh` and pass that root
+as `-DPACC_ROOT`; see `tools/qwen36/README.md`.

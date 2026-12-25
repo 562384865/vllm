@@ -586,7 +586,7 @@ def run_benchmark(cases, args, journal):
         runtime.update(worker_cls=args.worker_cls)
     if args.phase_bench:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        runtime["scheduler_cls"] = "evb2_bench_scheduler.PhaseScheduler"
+        runtime["scheduler_cls"] = "phase_scheduler.PhaseScheduler"
     max_requests = max(case.requests for case in cases)
     if args.context_matrix:
         max_requests = max(max_requests, max(CONTEXT_CONCURRENCIES))

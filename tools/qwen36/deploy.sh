@@ -1,76 +1,42 @@
 #!/usr/bin/env bash
 # =============================================================================
-# vLLM CPU 后端 RISC-V / b2p02 一键部署脚本（单文件，无其他依赖文件）
+# Qwen3.6 vLLM RISC-V / PACC environment deployment and build script
 # =============================================================================
 #
-# 功能
-#   本脚本在本地工作站执行，依次完成：
-#     1. 建反向代理隧道（让目标机能访问 PyPI/GitHub/apt）
-#     2. 把本脚本自身同步到目标机 ~/.vllm-riscv/deploy.sh
-#     3. 目标机安装工具链 / apt 依赖 / Python venv / pip 依赖
-#     4. clone 指定 commit 的 vLLM 和 oneDNN v3.13
-#     5. 打 RISC-V / torch 2.9 兼容补丁（脚本内联，可重复执行）
-#     6. 探测 VLEN 并编译 vLLM CPU 扩展
-#     7. 可选：加载 Qwen3.6-35B-A3B-BF16 做冒烟测试 / 基准测试
+# Runs on the local workstation and drives the target board over SSH; stages
+# can also run directly on the board with --on-target.
 #
-# 用法（在本地工作站执行）
-#   ./deploy-b2p02.sh               # 一键：隧道→同步→安装→拉源码→补丁→编译→冒烟
-#   RUN_SMOKE=0 ./deploy-b2p02.sh   # 只部署，不加载模型
-#   RUN_BENCH=1 ./deploy-b2p02.sh   # 部署 + 冒烟 + 基准
-#   ./deploy-b2p02.sh build         # 单独重跑某阶段
-#   ./deploy-b2p02.sh rebuild       # 改完 C++ 内核后增量重编
-#   ./deploy-b2p02.sh smoke
-#   ./deploy-b2p02.sh bench
-#   TARGET=b2p01 PROXY_URL= RUNTIME_ARCHIVE=/path/on/board/runtime.tar.zst \
-#       RUNTIME_SOURCE=home/ubuntu/checkout RUNTIME_OVERLAY=home/ubuntu/stage \
-#       ./deploy-b2p02.sh runtime
-#   可用阶段：setup | fetch | patch | patches | build | rebuild | runtime | smoke | bench | all（默认）
-#   PATCH_DIR=/path/to/patches ./deploy-b2p02.sh patches  # 应用功能补丁
+# Stages:
+#   all      setup -> fetch -> patch -> build (default), then smoke if RUN_SMOKE=1
+#   setup    install apt packages, Python venv and pip dependencies on target
+#   fetch    clone/fetch VLLM_REPO at VLLM_REF and oneDNN v3.13 on target
+#   patch    apply RISC-V/torch compatibility fixes and create torchvision stub
+#   build    build vLLM CPU extension and decode helper .so files
+#   rebuild  incremental C++/helper rebuild using build-riscv/
+#   smoke    load model and generate 16 tokens
 #
-# 修改代码后如何重编
-#   - 只改 Python（vllm/**.py）：不需要编译；editable 安装直接读取源码，
-#     重启进程即可。
-#   - 改 C++ 内核（csrc/**）：./deploy-b2p02.sh rebuild
-#     使用持久化 build-riscv 目录，只重编改动文件并拷贝 .so，首次会慢一些。
-#   - 改了 CMake/依赖配置：删除目标机 ~/vllm/build-riscv 后重跑 rebuild，
-#     或直接跑 ./deploy-b2p02.sh build。
+# Common overrides:
+#   TARGET=b2p02                 SSH target (default b2p02)
+#   VLLM_REPO=...                vLLM fork URL
+#   VLLM_REF=qianwen3.6_35B      branch/tag/commit to deploy
+#   VLLM_DIR=~/vllm              target source directory
+#   ONEDNN_DIR=~/onednn          target oneDNN v3.13 directory
+#   VENV=~/venv                  target Python venv
+#   MODEL=~/models/Qwen3.6-35B-A3B-BF16
+#   PACC_ROOT=~/pacc/unified     unified PACC library root with
+#                                include/ and lib/libpacc_library.a
+#                                (built by build_pacc_library.sh)
+#   VLLM_PACC=1                  enable PACC (0 for RVV-only)
+#   PROXY_URL=http://127.0.0.1:18080  target proxy; empty disables tunnel
+#   RUN_SMOKE=0                  skip smoke test in all
 #
-# 可覆盖的环境变量
-#   TARGET                  目标 SSH 主机，默认 b2p02
-#   LOCAL_PROXY             本地代理 host:port，默认 127.0.0.1:52345
-#   PROXY_URL               目标机看到的代理地址，默认 http://127.0.0.1:18080
-#                           目标机可直连外网时用 PROXY_URL= 关闭隧道和代理
-#   VLLM_REF                部署的 vLLM commit，默认 f8269cf4d0...
-#   VLLM_DIR / ONEDNN_DIR   目标机源码目录，默认 ~/vllm、~/onednn
-#   VENV                    目标机 venv，默认 ~/venv
-#   MODEL                   模型目录，默认 ~/models/Qwen3.6-35B-A3B-BF16
-#   VLLM_CPU_KVCACHE_SPACE  冒烟/基准的 KV cache GiB，默认 8
-#   VLLM_CPU_OMP_THREADS_BIND  OMP 绑核，默认 0-(nproc-1)
-#   RUN_SMOKE               默认 1；RUN_BENCH 默认 0
-#   RUNTIME_ARCHIVE         板端已传输的离线运行包，同目录含 bundle.sha256
-#   RUNTIME_SOURCE         包内含 vllm/ 的源码路径
-#   RUNTIME_OVERLAY        包内的已验证扩展及 Python 覆盖文件路径
-#   RUNTIME_VENV           包内 venv 路径，默认 home/ubuntu/venv
-#   RUNTIME_WHEELS         可选，板端离线 wheel 目录
-#
-# 前提与说明
-#   - 目标机：Ubuntu 26.04 riscv64，32 核（已验证 b2p02 / SiFive FU900）。
-#   - 目标机需免密 sudo；默认经本地代理上网。
-#   - 官方没有 torch 2.14 的 riscv64 wheel，因此使用 Ubuntu 的 torch 2.9.1。
-#   - 兼容补丁（t_patch 内联）：
-#       csrc/cpu/utils.hpp          RISC-V 用 sysconf 获取 L2，规避 torch 2.14 API
-#       vllm/utils/torch_utils.py   torch._opaque_base / register_opaque_type 降级
-#       vllm/env_override.py        torch<2.14 + Py3.14 时 torch.compile 降级为 no-op
-#       oneDNN rv64 CMakeLists      rvv_brgemm_matmul.cpp 加 -O1，规避 GCC 15 ICE
-#   - transformers 的 Qwen2-VL processor 会 import torchvision；riscv 无对应
-#     wheel，脚本会生成一个仅支持文本推理的最小 torchvision stub。
-#   - 编译时设置 CARGO=/bin/false，跳过可选的 Rust 前端（riscv64 上会失败）。
-#   - 模型不存在时 smoke/bench 自动跳过。
-#   - 已在 b2p02 验证：编译成功（0.0.0.dev0+cpu），冒烟输出
-#     "The quick brown fox jumps over the lazy dog"。
-#
-# 脚本本身会被复制到目标机并以 --on-target 参数执行；本地和目标机共用同一份
-# 代码，不需要其他脚本或补丁文件。
+# Notes:
+#   - Target: Ubuntu riscv64 with passwordless sudo, 32 cores (b2p02/EVB2A).
+#   - Torch comes from Ubuntu's python3-torch (no torch 2.14 riscv64 wheel).
+#   - The unified address-space PACC library is linked statically into _C;
+#     the board must have the matching PACC kernel driver loaded (no runnerd).
+#   - Helper libraries liblmheadgreedy.so and libdecodeblocks.so are built
+#     together with the vLLM extension.
 # =============================================================================
 set -euo pipefail
 
@@ -78,19 +44,18 @@ SELF=$(readlink -f "$0")
 TARGET=${TARGET:-b2p02}
 LOCAL_PROXY=${LOCAL_PROXY:-127.0.0.1:52345}
 PROXY_URL=${PROXY_URL-http://127.0.0.1:18080}
-VLLM_REF=${VLLM_REF:-f8269cf4d07166645b5459355a57c35d53543fac}
+VLLM_REPO=${VLLM_REPO:-https://github.com/562384865/vllm.git}
+VLLM_REF=${VLLM_REF:-qianwen3.6_35B}
 REMOTE_DIR='$HOME/.vllm-riscv'
-PATCH_DIR=${PATCH_DIR:-}
 
 # 在目标机上执行某个阶段，透传用户显式设置的环境变量。
 remote_run() {
     local stage=$1
     local parts=("LANG=C.UTF-8")
     local name
-    for name in PROXY_URL VLLM_REF VLLM_DIR VENV ONEDNN_DIR MODEL \
+    for name in PROXY_URL VLLM_REPO VLLM_REF VLLM_DIR VENV ONEDNN_DIR MODEL \
         VLLM_CPU_KVCACHE_SPACE VLLM_CPU_OMP_THREADS_BIND \
-        VLLM_PACC PACC_ROOT RUNTIME_ARCHIVE RUNTIME_SOURCE RUNTIME_OVERLAY \
-        RUNTIME_VENV RUNTIME_WHEELS; do
+        VLLM_PACC PACC_ROOT CC; do
         if [ "${!name+x}" = x ]; then
             parts+=("$name=$(printf %q "${!name}")")
         fi
@@ -102,18 +67,6 @@ remote_run() {
 sync_self() {
     ssh "$TARGET" "mkdir -p \"${REMOTE_DIR}\""
     ssh "$TARGET" "cat > \"${REMOTE_DIR}/deploy.sh\"" <"$SELF"
-}
-
-# 把本地功能补丁目录同步到目标机，供 patches/all 阶段应用。
-sync_patches() {
-    [ -n "${PATCH_DIR:-}" ] || return 0
-    [ -d "$PATCH_DIR" ] || {
-        echo "patch directory not found: $PATCH_DIR" >&2
-        return 1
-    }
-    ssh "$TARGET" "rm -rf \"${REMOTE_DIR}/patches\" && mkdir -p \"${REMOTE_DIR}/patches\""
-    tar -C "$PATCH_DIR" -cf - . | ssh "$TARGET" "tar -C \"${REMOTE_DIR}/patches\" -xf -"
-    echo "patches uploaded to ${TARGET}:${REMOTE_DIR}/patches"
 }
 
 # 在本地建立 SSH 反向隧道，把 LOCAL_PROXY 暴露给目标机。
@@ -188,7 +141,6 @@ t_setup() {
         python3 python3-pip python3-venv python3-dev
         numactl libnuma-dev libopenblas-dev
         librdmacm1 libibverbs1 libnl-3-200 libnl-route-3-200
-        rustc cargo
         libjpeg-dev libpng-dev libwebp-dev
         python3-torch python3-numpy python3-pil python3-opencv
         python3-regex python3-uvloop python3-zmq python3-psutil
@@ -245,78 +197,18 @@ for mod in ("transformers", "tokenizers", "safetensors", "huggingface_hub"):
 PY
 }
 
-# 在私有目录部署经过校验的板端快照，供外部验证和同构板复测。
-t_runtime() {
-    : "${RUNTIME_ARCHIVE:?Set RUNTIME_ARCHIVE to the archive on the board}"
-    : "${RUNTIME_SOURCE:?Set RUNTIME_SOURCE to the source path within the archive}"
-    : "${RUNTIME_OVERLAY:?Set RUNTIME_OVERLAY to the overlay path within the archive}"
-    : "${RUNTIME_VENV:=home/ubuntu/venv}"
-
-    local checksum expected actual runtime source_dir overlay python site_packages target file
-    checksum="$(dirname "$RUNTIME_ARCHIVE")/bundle.sha256"
-    read -r expected _ < "$checksum"
-    actual=$(sha256sum "$RUNTIME_ARCHIVE")
-    if [[ ${actual%% *} != "$expected" ]]; then
-        echo "Runtime archive checksum mismatch: $RUNTIME_ARCHIVE" >&2
-        return 1
-    fi
-    mkdir -p "$HOME/.vllm-riscv"
-    runtime=$(mktemp -d "$HOME/.vllm-riscv/runtime.XXXXXXXX")
-    tar -m -xf "$RUNTIME_ARCHIVE" -C "$runtime"
-    source_dir="$runtime/$RUNTIME_SOURCE"
-    overlay="$runtime/$RUNTIME_OVERLAY"
-    python="$runtime/$RUNTIME_VENV/bin/python"
-    test -x "$python"
-    test -d "$source_dir/vllm"
-    site_packages=$("$python" -B -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-    cp "$overlay/lib/_C.abi3.so" "$source_dir/vllm/_C.abi3.so"
-    for target in kernels/vllm_c.py ir/op.py model_executor/layers/layernorm.py \
-        model_executor/models/qwen3_next.py \
-        model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py \
-        model_executor/layers/mamba/ops/cpu/gdn_attention.py; do
-        file=${target##*/}
-        cp "$overlay/$file" "$source_dir/vllm/$target"
-    done
-    {
-        printf 'export PYTHON=%q\n' "$python"
-        printf 'export PYTHONPATH=%q\n' "$source_dir:$site_packages:$runtime/usr/lib/python3/dist-packages"
-        printf 'export LD_LIBRARY_PATH=%q\n' "$runtime/usr/lib/riscv64-linux-gnu"
-    } > "$runtime/runtime.env"
-    source "$runtime/runtime.env"
-    if [[ -n ${RUNTIME_WHEELS:-} ]]; then
-        "$python" -B -m pip install --no-index --no-deps "$RUNTIME_WHEELS"/*.whl
-    fi
-    VLLM_TARGET_DEVICE=cpu "$python" -B -c \
-        'import torch, transformers, uvicorn, vllm; from vllm import _C; print("torch", torch.__version__); print("transformers", transformers.__version__); print("vllm", vllm.__file__); print("extension", _C.__file__)'
-    sha256sum "$source_dir/vllm/_C.abi3.so"
-    printf 'runtime.env %s\n' "$runtime/runtime.env"
-}
-
-# 应用功能补丁集；按顺序执行 git apply，已应用的补丁会跳过。
-t_patches() {
-    : "${VLLM_DIR:=$HOME/vllm}"
-    local patch_dir=${PATCH_DIR:-$HOME/.vllm-riscv/patches}
-    local patch_file
-    compgen -G "$patch_dir/*.patch" >/dev/null || {
-        echo "No .patch files in $patch_dir" >&2
-        return 1
-    }
-    for patch_file in "$patch_dir"/*.patch; do
-        if git -C "$VLLM_DIR" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
-            echo "already applied: $patch_file"
-        else
-            git -C "$VLLM_DIR" apply "$patch_file"
-            echo "applied: $patch_file"
-        fi
-    done
-}
-
 # 构建单 token decode 的可选 C helper（liblmheadgreedy.so / libdecodeblocks.so）。
 build_decode_helpers() {
-    local helpers="$VLLM_DIR/tools/build_decode_helpers.sh"
-    if [ -f "$helpers" ]; then
-        CC="${CC:-gcc}" bash "$helpers" "$VLLM_DIR/vllm/v1/worker/cpu"
-    fi
+    : "${VLLM_DIR:=$HOME/vllm}"
+    local out="$VLLM_DIR/vllm/v1/worker/cpu"
+    local cc=${CC:-gcc}
+    mkdir -p "$out"
+    "$cc" -O3 -DRVV_TARGET_EVB2 -march=rv64gcv_zvbb_zvfbfwma -mabi=lp64d \
+        -fopenmp -fPIC -shared -I "$VLLM_DIR/csrc/cpu/riscv" \
+        "$VLLM_DIR/csrc/cpu/riscv/rvv_lm_head_greedy.c" -lm \
+        -o "$out/liblmheadgreedy.so"
+    "$cc" -O3 -fPIC -shared "$VLLM_DIR/vllm/v1/worker/cpu/libdecodeblocks.c" \
+        -o "$out/libdecodeblocks.so"
 }
 
 # 拉取指定 commit 的 vLLM 和 oneDNN v3.13；已有源码时直接复用。
@@ -329,14 +221,14 @@ t_fetch() {
     fi
 
     if [ -d "$VLLM_DIR/.git" ]; then
-        if [ "$(git -C "$VLLM_DIR" rev-parse HEAD)" != "$VLLM_REF" ]; then
-            git -C "$VLLM_DIR" fetch --depth 1 origin "$VLLM_REF"
-            git -C "$VLLM_DIR" checkout -q "$VLLM_REF"
+        if [ "$(git -C "$VLLM_DIR" rev-parse HEAD 2>/dev/null || true)" != "$VLLM_REF" ]; then
+            git -C "$VLLM_DIR" fetch --depth 1 "$VLLM_REPO" "$VLLM_REF"
+            git -C "$VLLM_DIR" checkout -q FETCH_HEAD
         fi
     elif [ -d "$VLLM_DIR" ] && [ -n "$(ls -A "$VLLM_DIR" 2>/dev/null)" ]; then
         echo "warning: $VLLM_DIR is not a git checkout; using it as-is" >&2
     else
-        git clone https://github.com/vllm-project/vllm.git "$VLLM_DIR"
+        git clone "$VLLM_REPO" "$VLLM_DIR"
         git -C "$VLLM_DIR" checkout -q "$VLLM_REF"
     fi
 
@@ -611,7 +503,12 @@ t_rebuild() {
         py_path=$("$VENV/bin/python" -c 'import sys; print(":".join(p for p in sys.path if p))')
         pacc_args=()
         if [ "${VLLM_PACC:-1}" = "1" ]; then
-            : "${PACC_ROOT:=$HOME/pacc/library_v426}"
+            : "${PACC_ROOT:=$HOME/pacc/unified}"
+            [ -f "$PACC_ROOT/lib/libpacc_library.a" ] || {
+                echo "unified PACC library not found: $PACC_ROOT/lib/libpacc_library.a" >&2
+                echo "build it with tools/qwen36/build_pacc_library.sh and install headers + lib/libpacc_library.a" >&2
+                exit 1
+            }
             pacc_args=(-DVLLM_PACC=ON -DPACC_ROOT="$PACC_ROOT")
         fi
         cmake -S "$VLLM_DIR" -B "$build_dir" -G Ninja \
@@ -654,9 +551,14 @@ t_build() {
     export FETCHCONTENT_SOURCE_DIR_ONEDNN="$ONEDNN_DIR"
     export CMAKE_ARGS="-DVLLM_RVV_VLEN=${vlen} -DCMAKE_LIBRARY_PATH=${libgomp_dir}"
     if [ "${VLLM_PACC:-1}" = "1" ]; then
-        : "${PACC_ROOT:=$HOME/pacc/library_v426}"
-        [ -f "$PACC_ROOT/lib/libpacc_library.a" ] || [ -f "$PACC_ROOT/lib/libpacc_actual.a" ] || {
-            echo "PACC library not found under $PACC_ROOT" >&2
+        : "${PACC_ROOT:=$HOME/pacc/unified}"
+        [ -f "$PACC_ROOT/lib/libpacc_library.a" ] || {
+            echo "unified PACC library not found: $PACC_ROOT/lib/libpacc_library.a" >&2
+            echo "build it with tools/qwen36/build_pacc_library.sh and install headers + lib/libpacc_library.a" >&2
+            exit 1
+        }
+        [ -f "$PACC_ROOT/include/pacc_matmul.h" ] || {
+            echo "unified PACC headers not found under $PACC_ROOT/include" >&2
             exit 1
         }
         export CMAKE_ARGS="$CMAKE_ARGS -DVLLM_PACC=ON -DPACC_ROOT=$PACC_ROOT"
@@ -712,92 +614,26 @@ PY
     rm -f "$py"
 }
 
-# 基准测试：latency / batch throughput / prefill；模型不存在时跳过。
-t_bench() {
-    : "${VENV:=$HOME/venv}"
-    : "${MODEL:=$HOME/models/Qwen3.6-35B-A3B-BF16}"
-    [ -e "$MODEL" ] || {
-        echo "model not found at $MODEL; skipping benchmark" >&2
-        return 0
-    }
-    export MODEL VLLM_USE_LAYERNAME=0 VLLM_TARGET_DEVICE=cpu
-    export VLLM_CPU_KVCACHE_SPACE="${VLLM_CPU_KVCACHE_SPACE:-8}"
-    export VLLM_CPU_OMP_THREADS_BIND="${VLLM_CPU_OMP_THREADS_BIND:-0-$(( $(nproc) - 1 ))}"
-    local py
-    py=$(mktemp /tmp/vllm-bench.XXXXXX.py)
-    cat >"$py" <<'PY'
-import os
-import time
-
-from vllm import LLM, SamplingParams
-
-
-def run(llm, n_in, n_out, batch, tag):
-    ids = [(i * 37 + 11) % 200000 + 1000 for i in range(n_in)]
-    prompts = [{"prompt_token_ids": ids} for _ in range(batch)]
-    params = SamplingParams(max_tokens=n_out, temperature=0.0, ignore_eos=True)
-    t0 = time.monotonic()
-    outs = llm.generate(prompts, params, use_tqdm=False)
-    dt = time.monotonic() - t0
-    out_tokens = sum(len(o.outputs[0].token_ids) for o in outs)
-    print(
-        f"[{tag}] batch={batch} in={n_in} out={n_out} time={dt:.2f}s "
-        f"out_tok/s={out_tokens / dt:.3f} in_tok/s={n_in * batch / dt:.2f}",
-        flush=True,
-    )
-
-
-def main():
-    llm = LLM(
-        model=os.environ["MODEL"],
-        max_model_len=4096,
-        dtype="bfloat16",
-        enforce_eager=True,
-        trust_remote_code=True,
-        disable_log_stats=True,
-    )
-    print("loaded", flush=True)
-    run(llm, 8, 8, 1, "warmup")
-    run(llm, 32, 32, 1, "latency")
-    run(llm, 128, 32, 4, "throughput")
-    run(llm, 512, 1, 1, "prefill")
-
-
-if __name__ == "__main__":
-    main()
-PY
-    cd /tmp
-    "$VENV/bin/python" "$py"
-    rm -f "$py"
-}
-
 # 目标机上的完整部署流水线：安装→拉源码→补丁→编译。
 t_all() {
     t_setup
     t_fetch
     t_patch
-    if compgen -G "${PATCH_DIR:-$HOME/.vllm-riscv/patches}/*.patch" >/dev/null; then
-        t_patches
-    fi
     t_build
 }
 
 # --------------------------------------------------------------------------
 # 分发：目标机分支（--on-target）与本地分支
 # --------------------------------------------------------------------------
-# 目标机分支：本地脚本通过 ssh 以 --on-target <stage> 调用同一份文件。
 if [ "${1:-}" = "--on-target" ]; then
     stage=${2:-all}
     case "$stage" in
         setup) t_setup ;;
         fetch) t_fetch ;;
         patch) t_patch ;;
-        patches) t_patches ;;
         build) t_build ;;
         rebuild) t_rebuild ;;
-        runtime) t_runtime ;;
         smoke) t_smoke ;;
-        bench) t_bench ;;
         all) t_all ;;
         *) echo "unknown target stage: $stage" >&2; exit 2 ;;
     esac
@@ -805,38 +641,23 @@ if [ "${1:-}" = "--on-target" ]; then
 fi
 
 # 本地分支：建隧道、同步自身、远程执行流水线。
-# all 阶段结束后，RUN_SMOKE=1 跑冒烟，RUN_BENCH=1 跑基准（默认分别为 1/0）。
 stage=${1:-all}
 case "$stage" in
     all)
         start_tunnel
         sync_self
-        sync_patches
         remote_run all
         if [ "${RUN_SMOKE:-1}" = "1" ]; then
             remote_run smoke
         fi
-        if [ "${RUN_BENCH:-0}" = "1" ]; then
-            remote_run bench
-        fi
         ;;
-    setup|fetch|patch|build|rebuild|smoke|bench)
+    setup|fetch|patch|build|rebuild|smoke)
         start_tunnel
-        sync_self
-        remote_run "$stage"
-        ;;
-    patches)
-        start_tunnel
-        sync_self
-        sync_patches
-        remote_run "$stage"
-        ;;
-    runtime)
         sync_self
         remote_run "$stage"
         ;;
     *)
-        echo "usage: $0 [all|setup|fetch|patch|patches|build|rebuild|runtime|smoke|bench]" >&2
+        echo "usage: $0 [all|setup|fetch|patch|build|rebuild|smoke]" >&2
         exit 2
         ;;
 esac
