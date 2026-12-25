@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # One-click accuracy/validation runner.
-# Starts the OpenAI-compatible service when needed, then runs smoke/cli/ppl.
+# Starts the OpenAI-compatible service when needed, then runs smoke/cli/ppl/concurrency.
 #
 # Usage:
 #   run.sh smoke [validate.py args...]
 #   run.sh cli [validate.py args...]
 #   run.sh ppl [validate.py args...]
+#   run.sh concurrency [validate.py args...]
 #
 # Environment:
 #   MODEL, PYTHON, PORT, BASE_URL, VLLM_RUNTIME_ENV, PPL_CHUNKS, CORPUS
@@ -13,11 +14,12 @@ set -euo pipefail
 
 if [[ ${1:-} == --help || $# -eq 0 ]]; then
     cat <<'HELP'
-Usage: run.sh {smoke|cli|ppl} [args...]
+Usage: run.sh {smoke|cli|ppl|concurrency} [args...]
 
-  smoke  run PP512/TG8 smoke benchmark through the HTTP API
-  cli    run short, long, or interactive CLI validation
-  ppl    compute perplexity (PPL_CHUNKS=4 default, 0=full corpus)
+  smoke        run PP512/TG8 smoke benchmark through the HTTP API
+  cli          run short, long, or interactive CLI validation
+  ppl          compute perplexity (PPL_CHUNKS=4 default, 0=full corpus)
+  concurrency  run concurrent streaming throughput/latency clients
 
 Environment:
   MODEL             model directory (default ~/models/Qwen3.6-35B-A3B-BF16)
@@ -33,8 +35,8 @@ fi
 cmd=$1
 shift
 case "$cmd" in
-    smoke|cli|ppl) ;;
-    *) echo "unknown command: $cmd (expected smoke, cli, or ppl)" >&2; exit 2 ;;
+    smoke|cli|ppl|concurrency|concurrent) ;;
+    *) echo "unknown command: $cmd (expected smoke, cli, ppl, or concurrency)" >&2; exit 2 ;;
 esac
 
 DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -107,6 +109,9 @@ case "$cmd" in
         ;;
     cli)
         "$PYTHON" "$DIR/validate.py" cli "$@" || rc=$?
+        ;;
+    concurrency|concurrent)
+        "$PYTHON" "$DIR/validate.py" concurrent "$@" || rc=$?
         ;;
     ppl)
         ppl_args=()

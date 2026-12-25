@@ -12,7 +12,9 @@ tools/qwen36/
 │   ├── phase_scheduler.py      # phase isolation for --llama-bench modes
 │   └── decode.sh / decode.py   # single-stream decode latency benchmark
 └── validate/
-    ├── run.sh                  # one-click smoke / PPL / CLI validation
+    ├── run.sh                  # one-click smoke / PPL / CLI / concurrency validation
+    ├── cli.sh                  # CLI validation wrapper -> run.sh cli
+    ├── concurrency.sh          # concurrency validation wrapper -> run.sh concurrency
     ├── serve.sh                # foreground OpenAI-compatible server
     ├── validate.py             # HTTP validation implementation
     └── data/long_prompt.txt    # long-context CLI test input
@@ -140,6 +142,12 @@ PPL_CHUNKS=4 CORPUS=/path/to/wiki.test.raw \
 bash tools/qwen36/validate/run.sh cli short
 bash tools/qwen36/validate/run.sh cli long
 bash tools/qwen36/validate/run.sh cli
+# or: bash tools/qwen36/validate/cli.sh short
+
+# concurrent streaming throughput/latency (4 clients x 4 requests by default)
+bash tools/qwen36/validate/run.sh concurrency
+bash tools/qwen36/validate/concurrency.sh --clients 8 --requests 2 \
+  --input-len 1024 --output-len 64
 ```
 
 Environment:
