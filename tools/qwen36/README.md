@@ -13,6 +13,7 @@ tools/qwen36/
 │   └── decode.sh / decode.py   # single-stream decode latency benchmark
 └── validate/
     ├── run.sh                  # one-click smoke / PPL / CLI / concurrency validation
+    ├── precision_gate.sh       # PACC FA=1 vs CPU attention=0 long-context gate
     ├── cli.sh                  # CLI validation wrapper -> run.sh cli
     ├── concurrency.sh          # concurrency validation wrapper -> run.sh concurrency
     ├── serve.sh                # foreground OpenAI-compatible server
@@ -103,6 +104,11 @@ bash tools/qwen36/deploy.sh all
 lossless MoE registry (`moe_lossless_primary.cpp`), which registers
 `torch.ops._C.riscv_pack_moe_lossless` and the unpack ops used by the
 single-token decode fast path.
+
+Mixed prefill+decode batches (e.g. a second long prompt arriving while the
+first request is decoding) keep PACC dense/MoE offload enabled for the
+prefill rows. `ForwardPlan.allow_device` is true whenever the batch contains
+prefill tokens, so the mixed step no longer falls back to CPU MoE/linear.
 
 ## 3. Performance benchmarks
 
@@ -195,5 +201,31 @@ keep `MAX_MODEL_LEN >= 33792`, `MAX_NUM_BATCHED_TOKENS >= MAX_MODEL_LEN`,
 default). On EVB2A also verify `/dev/pacc0..3` and PACC self-tests before A/B
 comparisons; a failed PACC lane can force PACC-FA/MoE fallback and produce
 misleading mixed prefill/decode numbers.
+
+### Long-context precision gate
+
+Compare PACC FlashAttention (`VLLM_PACC_FA=1`) with CPU attention
+(`VLLM_PACC_FA=0`) using greedy token IDs, PPL and long-context CLI:
+
+```bash
+# exact greedy token parity at 16K input, 32 output tokens
+bash tools/qwen36/validate/precision_gate.sh greedy
+
+# PPL parity (requires CORPUS; default ~/models/wikitext-2-raw/wiki.test.raw)
+CORPUS=/path/to/wiki.test.raw bash tools/qwen36/validate/precision_gate.sh ppl
+
+# long-context CLI token parity
+bash tools/qwen36/validate/precision_gate.sh cli
+
+# run all three checks
+bash tools/qwen36/validate/precision_gate.sh all
+```
+
+Configurable overrides: `LONG_LEN` (default `16384`), `LONG_TOKENS`
+(default `32`), `KV_CACHE_MIB` (default `16384`), `LONG_PROMPT`,
+`PPL_CHUNKS` (default `4`), `PPL_TOL` (default `0.05`), `CLI_TOKENS`
+(default `64`), `PORT` and `RESULTS_DIR`. The gate writes FA-on/FA-off logs
+and JSON results under `RESULTS_DIR` and exits non-zero on any mismatch or
+PPL difference above `PPL_TOL`.
 
 Results are written under `results/` by default and are not tracked in git.

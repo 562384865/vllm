@@ -19,7 +19,9 @@ class ForwardPlan:
 
     @property
     def allow_device(self) -> bool:
-        return self.prefill_tokens > 0 and self.decode_tokens == 0
+        # PACC dense/MoE kernels can execute the prefill rows of a mixed
+        # prefill+decode batch; pure decode still stays on the CPU fast path.
+        return self.prefill_tokens > 0
 
     @classmethod
     def from_batch(cls, batch: "InputBatch") -> "ForwardPlan":

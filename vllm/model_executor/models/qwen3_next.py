@@ -474,7 +474,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         ):
             return None
         plan = get_forward_plan()
-        if plan is None or not plan.allow_device or plan.decode_tokens != 0:
+        if plan is None or not plan.allow_device:
             return None
         state = self._pacc_shared_state()
         if state is None:
